@@ -31,10 +31,12 @@ extension _AppScreenTabNavigation on _AppScreenState {
       ]);
       return;
     }
+    final bool preservePage =
+        page != null && !(page is ReaderPageData && page.imageUrls.isEmpty);
     await _loadUri(
       _currentUri,
       bypassCache: true,
-      preserveVisiblePage: _page != null,
+      preserveVisiblePage: preservePage,
       sourceTabIndex: _nav.selectedIndex,
       historyMode: NavigationIntent.preserve,
     );

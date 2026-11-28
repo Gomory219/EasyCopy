@@ -123,6 +123,9 @@ class SiteHtmlPageLoader {
       redirectCount += 1
     ) {
       final Stopwatch stopwatch = Stopwatch()..start();
+      final bool isReaderChapter = currentUri.path.toLowerCase().contains(
+        '/chapter/',
+      );
       final NetworkResponseBytes response = await NetworkClient.sendForBytes(
         _client,
         () => http.Request('GET', currentUri)
@@ -131,10 +134,10 @@ class SiteHtmlPageLoader {
           ..headers.addAll(headers),
         uri: currentUri,
         timeout: _requestTimeout,
-        maxRetries: 1,
+        maxRetries: isReaderChapter ? 2 : 1,
         label: 'html.get',
       );
-      if (currentUri.path.toLowerCase().contains('/chapter/')) {
+      if (isReaderChapter) {
         DebugTrace.log('reader.html_request_complete', <String, Object?>{
           'uri': currentUri.toString(),
           'statusCode': response.statusCode,
@@ -176,6 +179,7 @@ class SiteHtmlPageLoader {
     return <String, String>{
       'User-Agent': _userAgent,
       'Accept': accept,
+      'Referer': _hostManager.baseUri.toString(),
       if (_session.cookieHeader.isNotEmpty) 'Cookie': _session.cookieHeader,
       ...extra,
     };

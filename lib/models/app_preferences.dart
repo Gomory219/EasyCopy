@@ -468,6 +468,144 @@ class ReaderPreferences {
   }
 }
 
+enum AiTranslationPrefetchMode { disabled, byPage, byChapter }
+
+@immutable
+class AiTranslationPreferences {
+  const AiTranslationPreferences({
+    this.enabled = false,
+    this.baseUrl = defaultBaseUrl,
+    this.apiKey = '',
+    this.model = defaultModel,
+    this.targetLanguage = defaultTargetLanguage,
+    this.customPrompt = '',
+    this.prefetchMode = AiTranslationPrefetchMode.byPage,
+    this.prefetchPageCount = defaultPrefetchPageCount,
+    this.prefetchChapterCount = defaultPrefetchChapterCount,
+    this.prefetchConcurrency = defaultPrefetchConcurrency,
+  });
+
+  factory AiTranslationPreferences.fromJson(Map<String, Object?> json) {
+    final String rawBaseUrl = (json['baseUrl'] as String?)?.trim() ?? '';
+    final String rawModel = (json['model'] as String?)?.trim() ?? '';
+    final String rawTargetLanguage =
+        (json['targetLanguage'] as String?)?.trim() ?? '';
+    final int parsedPageCount = _clampInt(
+      json['prefetchPageCount'],
+      1,
+      10,
+      defaultPrefetchPageCount,
+    );
+    final int parsedChapterCount = _clampInt(
+      json['prefetchChapterCount'],
+      0,
+      2,
+      defaultPrefetchChapterCount,
+    );
+    final int parsedConcurrency = _clampInt(
+      json['prefetchConcurrency'],
+      1,
+      5,
+      defaultPrefetchConcurrency,
+    );
+    return AiTranslationPreferences(
+      enabled: (json['enabled'] as bool?) ?? false,
+      baseUrl: rawBaseUrl.isEmpty ? defaultBaseUrl : rawBaseUrl,
+      apiKey: (json['apiKey'] as String?)?.trim() ?? '',
+      model: rawModel.isEmpty ? defaultModel : rawModel,
+      targetLanguage: rawTargetLanguage.isEmpty
+          ? defaultTargetLanguage
+          : rawTargetLanguage,
+      customPrompt: (json['customPrompt'] as String?)?.trim() ?? '',
+      prefetchMode: _enumValue<AiTranslationPrefetchMode>(
+        AiTranslationPrefetchMode.values,
+        json['prefetchMode'],
+        AiTranslationPrefetchMode.byPage,
+      ),
+      prefetchPageCount: parsedPageCount,
+      prefetchChapterCount: parsedChapterCount,
+      prefetchConcurrency: parsedConcurrency,
+    );
+  }
+
+  static int _clampInt(
+    Object? rawValue,
+    int minValue,
+    int maxValue,
+    int fallback,
+  ) {
+    final int? parsed = rawValue is num
+        ? rawValue.round()
+        : int.tryParse((rawValue as String?)?.trim() ?? '');
+    if (parsed == null) return fallback;
+    return parsed.clamp(minValue, maxValue).toInt();
+  }
+
+  static const String defaultBaseUrl = 'https://api.openai.com/v1';
+  static const String defaultModel = 'gpt-4o-mini';
+  static const String defaultTargetLanguage = '简体中文';
+  static const int defaultPrefetchPageCount = 1;
+  static const int defaultPrefetchChapterCount = 0;
+  static const int defaultPrefetchConcurrency = 2;
+
+  final bool enabled;
+  final String baseUrl;
+  final String apiKey;
+  final String model;
+  final String targetLanguage;
+  final String customPrompt;
+  final AiTranslationPrefetchMode prefetchMode;
+  final int prefetchPageCount;
+  final int prefetchChapterCount;
+  final int prefetchConcurrency;
+
+  bool get isConfigured =>
+      baseUrl.trim().isNotEmpty &&
+      apiKey.trim().isNotEmpty &&
+      model.trim().isNotEmpty;
+
+  AiTranslationPreferences copyWith({
+    bool? enabled,
+    String? baseUrl,
+    String? apiKey,
+    String? model,
+    String? targetLanguage,
+    String? customPrompt,
+    AiTranslationPrefetchMode? prefetchMode,
+    int? prefetchPageCount,
+    int? prefetchChapterCount,
+    int? prefetchConcurrency,
+  }) {
+    return AiTranslationPreferences(
+      enabled: enabled ?? this.enabled,
+      baseUrl: baseUrl ?? this.baseUrl,
+      apiKey: apiKey ?? this.apiKey,
+      model: model ?? this.model,
+      targetLanguage: targetLanguage ?? this.targetLanguage,
+      customPrompt: customPrompt ?? this.customPrompt,
+      prefetchMode: prefetchMode ?? this.prefetchMode,
+      prefetchPageCount: prefetchPageCount ?? this.prefetchPageCount,
+      prefetchChapterCount: prefetchChapterCount ?? this.prefetchChapterCount,
+      prefetchConcurrency: prefetchConcurrency ?? this.prefetchConcurrency,
+    );
+  }
+
+  Map<String, Object?> toJson() {
+    return <String, Object?>{
+      'enabled': enabled,
+      'baseUrl': baseUrl.trim(),
+      'apiKey': apiKey.trim(),
+      'model': model.trim(),
+      'targetLanguage': targetLanguage.trim(),
+      'customPrompt': customPrompt.trim(),
+      'prefetchMode': _enumName(prefetchMode),
+      'prefetchPageCount': prefetchPageCount,
+      'prefetchConcurrency': prefetchConcurrency,
+      'prefetchChapterCount': prefetchChapterCount,
+    };
+  }
+}
+
 @immutable
 class AppPreferences {
   const AppPreferences({
@@ -476,6 +614,7 @@ class AppPreferences {
     this.downloadPreferences = const DownloadPreferences(),
     this.wallpaperPreferences = const WallpaperPreferences(),
     this.shortcutPreferences = const ShortcutPreferences(),
+    this.aiTranslationPreferences = const AiTranslationPreferences(),
     this.profileCollectionSort = AppConfig.defaultProfileCollectionSort,
     this.lastPrimaryTabIndex = 0,
     this.chineseConversionMode = ChineseConversionMode.disabled,
@@ -507,6 +646,13 @@ class AppPreferences {
       ),
       shortcutPreferences: ShortcutPreferences.fromJson(
         ((json['shortcutPreferences'] as Map<Object?, Object?>?) ??
+                const <Object?, Object?>{})
+            .map(
+              (Object? key, Object? value) => MapEntry(key.toString(), value),
+            ),
+      ),
+      aiTranslationPreferences: AiTranslationPreferences.fromJson(
+        ((json['aiTranslationPreferences'] as Map<Object?, Object?>?) ??
                 const <Object?, Object?>{})
             .map(
               (Object? key, Object? value) => MapEntry(key.toString(), value),
@@ -546,6 +692,7 @@ class AppPreferences {
   final DownloadPreferences downloadPreferences;
   final WallpaperPreferences wallpaperPreferences;
   final ShortcutPreferences shortcutPreferences;
+  final AiTranslationPreferences aiTranslationPreferences;
   final ProfileCollectionSort profileCollectionSort;
   final int lastPrimaryTabIndex;
   final ChineseConversionMode chineseConversionMode;
@@ -610,6 +757,7 @@ class AppPreferences {
     DownloadPreferences? downloadPreferences,
     WallpaperPreferences? wallpaperPreferences,
     ShortcutPreferences? shortcutPreferences,
+    AiTranslationPreferences? aiTranslationPreferences,
     ProfileCollectionSort? profileCollectionSort,
     int? lastPrimaryTabIndex,
     ChineseConversionMode? chineseConversionMode,
@@ -620,6 +768,8 @@ class AppPreferences {
       downloadPreferences: downloadPreferences ?? this.downloadPreferences,
       wallpaperPreferences: wallpaperPreferences ?? this.wallpaperPreferences,
       shortcutPreferences: shortcutPreferences ?? this.shortcutPreferences,
+      aiTranslationPreferences:
+          aiTranslationPreferences ?? this.aiTranslationPreferences,
       profileCollectionSort:
           profileCollectionSort ?? this.profileCollectionSort,
       lastPrimaryTabIndex: lastPrimaryTabIndex ?? this.lastPrimaryTabIndex,
@@ -635,6 +785,7 @@ class AppPreferences {
       'downloadPreferences': downloadPreferences.toJson(),
       'wallpaperPreferences': wallpaperPreferences.toJson(),
       'shortcutPreferences': shortcutPreferences.toJson(),
+      'aiTranslationPreferences': aiTranslationPreferences.toJson(),
       'profileCollectionSort': _enumName(profileCollectionSort),
       'lastPrimaryTabIndex': lastPrimaryTabIndex,
       'chineseConversionMode': _enumName(chineseConversionMode),

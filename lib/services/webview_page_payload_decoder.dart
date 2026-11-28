@@ -12,7 +12,11 @@ class WebViewPagePayloadDecoder {
     normalized.remove('readerCipherKey');
     normalized.remove('detailCipherKey');
     normalized.remove('detailChapterCiphertext');
-    return PageCacheStore.restorePagePayload(normalized);
+    final SitePage page = PageCacheStore.restorePagePayload(normalized);
+    if (page is ReaderPageData && page.imageUrls.isEmpty) {
+      throw SiteHtmlPageParseException('章节图片加载失败，请稍后重试。');
+    }
+    return page;
   }
 
   static void _restoreReaderImages(Map<String, Object?> payload) {

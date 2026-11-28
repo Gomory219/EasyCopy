@@ -97,6 +97,7 @@ class PageRepository {
     final CachedPageHit? inMemory = _memoryCache.remove(key);
     if (inMemory != null &&
         _isSupportedCache(inMemory.envelope) &&
+        _isCacheablePage(inMemory.page) &&
         !inMemory.envelope.isHardExpired(DateTime.now())) {
       _memoryCache[key] = inMemory.copyWith(fromMemory: true);
       return _filteredHit(_memoryCache[key]!);
@@ -113,9 +114,14 @@ class PageRepository {
       return null;
     }
 
+    final SitePage restoredPage = PageCacheStore.restorePage(envelope);
+    if (!_isCacheablePage(restoredPage)) {
+      return null;
+    }
+
     final CachedPageHit hit = CachedPageHit(
       key: key,
-      page: PageCacheStore.restorePage(envelope),
+      page: restoredPage,
       envelope: envelope,
     );
     _putMemory(hit);
@@ -194,6 +200,9 @@ class PageRepository {
     SitePage page, {
     required String authScope,
   }) async {
+    if (!_isCacheablePage(page)) {
+      return;
+    }
     final int generation = _generationFor(authScope);
     final Uri pageUri = AppConfig.rewriteToCurrentHost(Uri.parse(page.uri));
     final PageQueryKey key = PageQueryKey.forUri(pageUri, authScope: authScope);
@@ -229,7 +238,8 @@ class PageRepository {
       authScope: requestedKey.authScope,
       requestContext: requestContext,
     );
-    if (generation != _generationFor(requestedKey.authScope)) {
+    if (generation != _generationFor(requestedKey.authScope) ||
+        !_isCacheablePage(page)) {
       return _blockedFilter.apply(page);
     }
 
@@ -305,7 +315,11 @@ class PageRepository {
   }) {
     // Reader content is effectively immutable after publish; avoid reloading
     // large chapter payloads on soft-expiry and just refresh local validation.
+    final Object? rawImageUrls = envelope.payload['imageUrls'];
+    final bool hasReaderImages =
+        rawImageUrls is List && rawImageUrls.isNotEmpty;
     return envelope.pageType == SitePageType.reader &&
+        hasReaderImages &&
         SitePageRoute.forUri(uri) == SitePageRoute.reader;
   }
 
@@ -344,5 +358,9 @@ class PageRepository {
   bool _isSupportedCache(CachedPageEnvelope envelope) {
     return envelope.pageType != SitePageType.reader ||
         envelope.readerCacheVersion == PageCacheStore.readerCacheVersion;
+  }
+
+  bool _isCacheablePage(SitePage page) {
+    return page is! ReaderPageData || page.imageUrls.isNotEmpty;
   }
 }

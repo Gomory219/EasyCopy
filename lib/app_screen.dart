@@ -57,6 +57,7 @@ import 'package:reader/services/rank_filter_selection.dart';
 import 'package:reader/services/reader_navigation_repairer.dart';
 import 'package:reader/services/reader_platform_bridge.dart';
 import 'package:reader/services/site_api_client.dart';
+import 'package:reader/services/site_html_page_parser.dart';
 import 'package:reader/services/standard_page_load_controller.dart';
 import 'package:reader/services/tab_activation_policy.dart';
 import 'package:reader/services/uri_keys.dart';
@@ -552,6 +553,7 @@ class _AppScreenState extends State<AppScreen> with WidgetsBindingObserver {
                                 _logout(showFeedback: false),
                             onResolveHistoryCover:
                                 _resolveHistoryCoverForCatalog,
+                            onRequestReload: _retryCurrentPage,
                           ),
                         ),
                       )

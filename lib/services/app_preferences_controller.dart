@@ -38,6 +38,9 @@ class AppPreferencesController extends ChangeNotifier {
   ShortcutPreferences get shortcutPreferences =>
       _preferences.shortcutPreferences;
 
+  AiTranslationPreferences get aiTranslationPreferences =>
+      _preferences.aiTranslationPreferences;
+
   ProfileCollectionSort get profileCollectionSort =>
       _preferences.profileCollectionSort;
 
@@ -97,6 +100,17 @@ class AppPreferencesController extends ChangeNotifier {
     return _updatePreferences(
       (AppPreferences current) => current.copyWith(
         shortcutPreferences: transform(current.shortcutPreferences),
+      ),
+    );
+  }
+
+  Future<void> updateAiTranslationPreferences(
+    AiTranslationPreferences Function(AiTranslationPreferences current)
+    transform,
+  ) {
+    return _updatePreferences(
+      (AppPreferences current) => current.copyWith(
+        aiTranslationPreferences: transform(current.aiTranslationPreferences),
       ),
     );
   }

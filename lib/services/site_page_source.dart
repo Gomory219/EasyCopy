@@ -8,6 +8,7 @@ import 'package:reader/services/navigation_request_guard.dart';
 import 'package:reader/services/network_diagnostics.dart';
 import 'package:reader/services/site_api_client.dart';
 import 'package:reader/services/site_html_page_loader.dart';
+import 'package:reader/services/site_html_page_parser.dart';
 
 typedef SitePageLoader =
     Future<SitePage> Function(
@@ -136,6 +137,9 @@ class RoutedSitePageSource implements SitePageSource {
             authScope: authScope,
             requestContext: requestContext,
           );
+          if (page is ReaderPageData && page.imageUrls.isEmpty) {
+            throw SiteHtmlPageParseException('章节图片加载失败，请稍后重试。');
+          }
           _probeReader(page, label: 'reader.first_image');
           return page;
         } catch (error) {
@@ -149,11 +153,17 @@ class RoutedSitePageSource implements SitePageSource {
             'Reader HTML loader failed for ${targetUri.path}; '
             'falling back to standard loader. $error',
           );
+          if (error.toString().contains('429')) {
+            await Future<void>.delayed(const Duration(milliseconds: 800));
+          }
           final SitePage page = await fallback(
             targetUri,
             authScope: authScope,
             requestContext: requestContext,
           );
+          if (page is ReaderPageData && page.imageUrls.isEmpty) {
+            throw SiteHtmlPageParseException('章节图片加载失败，请稍后重试。');
+          }
           _probeReader(page, label: 'reader.first_image_fallback');
           return page;
         }

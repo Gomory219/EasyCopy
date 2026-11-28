@@ -54,6 +54,35 @@ class _SettingsCard extends StatelessWidget {
                 },
         ),
       ),
+      AnimatedBuilder(
+        animation: AppPreferencesController.instance,
+        builder: (BuildContext context, Widget? _) {
+          final AiTranslationPreferences aiPrefs =
+              AppPreferencesController.instance.aiTranslationPreferences;
+          final String statusLabel = !aiPrefs.isConfigured
+              ? '未配置'
+              : (aiPrefs.enabled ? '已启用 · ${aiPrefs.model}' : '未启用');
+          return _SettingsEntryRow(
+            label: 'AI 漫画翻译',
+            valueLabel: statusLabel,
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () {
+              unawaited(
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (BuildContext context) {
+                      return AiTranslationSettingsPage(
+                        preferencesController:
+                            AppPreferencesController.instance,
+                      );
+                    },
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
       if (hostEntry != null) hostEntry!,
       _SettingsEntryRow(label: '当前版本', valueLabel: versionLabel),
       _SettingsEntryRow(

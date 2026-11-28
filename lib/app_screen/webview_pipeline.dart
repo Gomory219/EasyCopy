@@ -267,6 +267,8 @@ extension _AppScreenWebviewPipeline on _AppScreenState {
       pendingLoad.completer.complete(page);
       _standardPageLoadController.clear(pendingLoad);
       _detachPrimaryWebViewIfIdle();
+    } on SiteHtmlPageParseException catch (error) {
+      _failPendingPageLoad(error.message);
     } catch (_) {
       _failPendingPageLoad('转换数据解析失败。');
     }

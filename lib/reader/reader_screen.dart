@@ -19,6 +19,7 @@ import 'package:reader/reader/reader_pinch_zoom.dart';
 import 'package:reader/reader/reader_progress_seek_bar.dart';
 import 'package:reader/reader/reader_sheet_swipe_dismiss.dart';
 import 'package:reader/reader/reader_status_label.dart';
+import 'package:reader/reader/reader_translation_overlay.dart';
 import 'package:reader/services/app_preferences_controller.dart';
 import 'package:reader/services/chinese_converter.dart';
 import 'package:reader/services/image_cache.dart';
@@ -67,6 +68,7 @@ class ReaderScreen extends StatefulWidget {
     required this.onRequestAuth,
     required this.onLogoutForExpiredSession,
     required this.onResolveHistoryCover,
+    this.onRequestReload,
     this.openAtEnd = false,
     this.onOpenAtEndConsumed,
     super.key,
@@ -79,6 +81,7 @@ class ReaderScreen extends StatefulWidget {
   final Future<void> Function() onRequestAuth;
   final Future<void> Function() onLogoutForExpiredSession;
   final ResolveReaderHistoryCover onResolveHistoryCover;
+  final Future<void> Function()? onRequestReload;
 
   /// 本章打开后定位末页。
   final bool openAtEnd;
@@ -888,6 +891,43 @@ class ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  Widget _buildEmptyReaderState(BuildContext context, ReaderPageData page) {
+    final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    final Future<void> Function()? onReload = widget.onRequestReload;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.broken_image_outlined,
+              size: 40,
+              color: colorScheme.onSurface.withValues(alpha: 0.45),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              '章节图片未能加载',
+              style: TextStyle(
+                color: colorScheme.onSurface.withValues(alpha: 0.78),
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            if (onReload != null) ...<Widget>[
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () => unawaited(onReload()),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('重新加载'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildReaderCommentTailPage(
     BuildContext context,
     ReaderPageData page, {
@@ -985,11 +1025,13 @@ class ReaderScreenState extends State<ReaderScreen> {
         final ColorScheme colorScheme = Theme.of(context).colorScheme;
         final bool isZoomed = _controller.zoomScale > 1.01;
 
-        Widget readerContent = _controller.isBook
-            ? _buildBook(context, page)
-            : (_controller.isPaged
-                  ? _buildReaderPagedContent(context, page)
-                  : _buildReaderScrollableContent(context, page));
+        Widget readerContent = page.imageUrls.isEmpty
+            ? _buildEmptyReaderState(context, page)
+            : (_controller.isBook
+                  ? _buildBook(context, page)
+                  : (_controller.isPaged
+                        ? _buildReaderPagedContent(context, page)
+                        : _buildReaderScrollableContent(context, page)));
 
         if (PlatformCapabilities.isDesktop) {
           readerContent = ScrollConfiguration(
@@ -1130,6 +1172,13 @@ class ReaderScreenState extends State<ReaderScreen> {
                       ),
                     ),
                     _buildReaderOverlay(context, page),
+                    ReaderTranslationOverlay(
+                      page: page,
+                      currentImageIndex: _controller.isPaged
+                          ? _controller.currentPageIndex
+                          : _controller.visibleImageIndex,
+                      preferencesController: _controller.preferencesController,
+                    ),
                     _buildChapterControlsOverlay(context, page),
                   ],
                 ),

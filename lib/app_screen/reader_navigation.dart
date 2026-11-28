@@ -6,6 +6,9 @@ extension _AppScreenReaderNavigation on _AppScreenState {
   }
 
   bool _shouldBypassUnknownCache(Uri uri, SitePage page) {
+    if (page is ReaderPageData && page.imageUrls.isEmpty) {
+      return true;
+    }
     if (page is! UnknownPageData) {
       return false;
     }

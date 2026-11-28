@@ -123,7 +123,7 @@ class NetworkClient {
           attempt: attempt,
         );
         if (attempt < allowedRetries && shouldRetryResult(result)) {
-          await _delayBeforeRetry(attempt);
+          await _delayBeforeRetry(attempt, statusCode: statusCode);
           continue;
         }
         return result;
@@ -165,9 +165,12 @@ class NetworkClient {
         error is http.ClientException;
   }
 
-  static Future<void> _delayBeforeRetry(int attempt) {
+  static Future<void> _delayBeforeRetry(int attempt, {int? statusCode}) {
+    final int baseMs = statusCode == 429
+        ? 1200
+        : _retryDelay.inMilliseconds;
     return Future<void>.delayed(
-      Duration(milliseconds: _retryDelay.inMilliseconds * (attempt + 1)),
+      Duration(milliseconds: baseMs * (attempt + 1)),
     );
   }
 

@@ -428,6 +428,34 @@ extension _ReaderSettingsSheet on ReaderScreenState {
                                     ),
                                   ],
                                 ),
+                                if (preferencesController
+                                    .aiTranslationPreferences
+                                    .isConfigured) ...<Widget>[
+                                  const SizedBox(height: 12),
+                                  SettingsSection(
+                                    children: <Widget>[
+                                      SettingsSwitchRow(
+                                        label: 'AI 漫画翻译浮层',
+                                        value: preferencesController
+                                            .aiTranslationPreferences
+                                            .enabled,
+                                        onChanged: (bool value) {
+                                          unawaited(
+                                            preferencesController
+                                                .updateAiTranslationPreferences(
+                                                  (
+                                                    AiTranslationPreferences
+                                                    current,
+                                                  ) => current.copyWith(
+                                                    enabled: value,
+                                                  ),
+                                                ),
+                                          );
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ],
                             ),
                           ),

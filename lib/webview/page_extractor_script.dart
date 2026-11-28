@@ -712,27 +712,29 @@ const String _pageExtractionScriptTemplate = r"""
       detailChapterCiphertext: detailChapterState.ciphertext,
     };
   };
-  const buildReaderPayload = () => {
-    const headerText = queryText(document, 'h4.header');
-    const titleParts = headerText.split('/');
-    const images = uniqueBy(
+  const readReaderScriptString = (name) => {
+    const globalValue = window[name];
+    if (typeof globalValue === 'string' && cleanText(globalValue)) {
+      return cleanText(globalValue);
+    }
+    const allScriptText = Array.from(document.scripts)
+      .map((script) => script.textContent || '')
+      .join('\n');
+    return extractAssignedString(allScriptText, name);
+  };
+  const collectReaderDomImages = () =>
+    uniqueBy(
       Array.from(document.querySelectorAll('.comicContent-list img'))
         .map((img) => imageUrl(img))
         .filter((url) => url.length > 0),
       (url) => url,
     );
-    const allScriptText = Array.from(document.scripts)
-      .map((script) => script.textContent || '')
-      .join('\n');
-    const scriptStringValue = (name) => {
-      const globalValue = window[name];
-      if (typeof globalValue === 'string' && cleanText(globalValue)) {
-        return cleanText(globalValue);
-      }
-      return extractAssignedString(allScriptText, name);
-    };
-    const contentKey = scriptStringValue('contentKey');
-    const readerCipherKey = scriptStringValue('cct');
+  const buildReaderPayload = () => {
+    const headerText = queryText(document, 'h4.header');
+    const titleParts = headerText.split('/');
+    const images = collectReaderDomImages();
+    const contentKey = readReaderScriptString('contentKey');
+    const readerCipherKey = readReaderScriptString('cct');
 
     return {
       type: 'reader',
@@ -766,10 +768,19 @@ const String _pageExtractionScriptTemplate = r"""
   });
   const needsMoreTime = (type) => {
     if (type === 'reader') {
-      const hasContentKey =
-        typeof window.contentKey === 'string' && cleanText(window.contentKey);
-      const currentCount = document.querySelectorAll('.comicContent-list img').length;
-      return !hasContentKey && currentCount === 0 && state.attempts < 6;
+      const hasContentKey = !!readReaderScriptString('contentKey');
+      const hasCipherKey = !!readReaderScriptString('cct');
+      if (hasContentKey && hasCipherKey) {
+        return false;
+      }
+      const validImageCount = collectReaderDomImages().length;
+      if (!hasContentKey && validImageCount > 0) {
+        return false;
+      }
+      if (hasContentKey && validImageCount > 0 && state.attempts >= 15) {
+        return false;
+      }
+      return state.attempts < 25;
     }
 
     if (type === 'detail') {
