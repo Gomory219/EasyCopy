@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:reader/config/app_config.dart';
 import 'package:reader/models/app_preferences.dart';
+import 'package:reader/models/manga_translation_result.dart';
 import 'package:reader/models/page_models.dart';
 import 'package:reader/services/desktop_page_extractor.dart';
 import 'package:reader/services/image_cache.dart';
@@ -41,6 +42,8 @@ class MangaTranslationService {
       LinkedHashMap<String, String>();
   final Map<String, Future<String>> _inFlight = <String, Future<String>>{};
   final Map<String, DateTime> _prefetchFailedUntil = <String, DateTime>{};
+  final Map<String, _StructuredFormatMode> _endpointFormatModes =
+      <String, _StructuredFormatMode>{};
   final Queue<_PrefetchTask> _prefetchQueue = Queue<_PrefetchTask>();
   final Set<String> _queuedPrefetchKeys = <String>{};
   int _activePrefetchCount = 0;
@@ -438,6 +441,55 @@ class MangaTranslationService {
     return uiController.stream;
   }
 
+  String _formatEndpointKey(
+    Uri endpoint,
+    AiTranslationPreferences preferences,
+  ) {
+    return '${endpoint.toString()}|${preferences.model.trim()}';
+  }
+
+  _StructuredFormatMode _nextDowngradedMode(_StructuredFormatMode current) {
+    switch (current) {
+      case _StructuredFormatMode.jsonSchema:
+        return _StructuredFormatMode.jsonObject;
+      case _StructuredFormatMode.jsonObject:
+      case _StructuredFormatMode.none:
+        return _StructuredFormatMode.none;
+    }
+  }
+
+  bool _isResponseFormatUnsupported(
+    int statusCode,
+    String responseBody,
+    String detail,
+  ) {
+    if (statusCode != 400 && statusCode != 422) {
+      return false;
+    }
+    final String lower = '$detail $responseBody'.toLowerCase();
+    if (lower.contains('response_format') ||
+        lower.contains('json_schema') ||
+        lower.contains('json_object')) {
+      return true;
+    }
+    return lower.contains('schema') &&
+        (lower.contains('support') ||
+            lower.contains('invalid') ||
+            lower.contains('unknown') ||
+            lower.contains('unrecognized') ||
+            lower.contains('extra'));
+  }
+
+  String _canonicalizeOutput(String raw) {
+    final MangaTranslationDocument doc = MangaTranslationDocument.parseFinal(
+      raw,
+    );
+    if (doc.isStructured) {
+      return doc.toCanonicalJson();
+    }
+    return raw.trim();
+  }
+
   Future<String> _executeStreamingRequest({
     required String imageUrl,
     required AiTranslationPreferences preferences,
@@ -454,23 +506,43 @@ class MangaTranslationService {
 
     final Uri endpoint = _resolveChatCompletionsUri(preferences.baseUrl);
     final String apiKey = preferences.apiKey.trim();
+    final String formatKey = _formatEndpointKey(endpoint, preferences);
+    _StructuredFormatMode mode =
+        _endpointFormatModes[formatKey] ?? _StructuredFormatMode.jsonSchema;
 
-    return _sendStreamingHttp(
-      endpoint: endpoint,
-      apiKey: apiKey,
-      payload: _buildImagePayload(
-        imageBytes: imageBytes,
-        preferences: preferences,
-        stream: true,
-      ),
-      onPartialText: onPartialText,
-    );
+    while (true) {
+      try {
+        final String rawResult = await _sendStreamingHttp(
+          endpoint: endpoint,
+          apiKey: apiKey,
+          payload: _buildImagePayload(
+            imageBytes: imageBytes,
+            preferences: preferences,
+            stream: true,
+            formatMode: mode,
+          ),
+          allowFormatDowngrade: mode != _StructuredFormatMode.none,
+          onPartialText: onPartialText,
+        );
+        _endpointFormatModes[formatKey] = mode;
+        final String canonical = _canonicalizeOutput(rawResult);
+        onPartialText(canonical);
+        return canonical;
+      } on _ResponseFormatUnsupportedException {
+        if (mode == _StructuredFormatMode.none) {
+          rethrow;
+        }
+        mode = _nextDowngradedMode(mode);
+        _endpointFormatModes[formatKey] = mode;
+      }
+    }
   }
 
   Future<String> _sendStreamingHttp({
     required Uri endpoint,
     required String apiKey,
     required Map<String, Object?> payload,
+    required bool allowFormatDowngrade,
     required void Function(String partial) onPartialText,
   }) async {
     final http.Client client = http.Client();
@@ -501,6 +573,20 @@ class MangaTranslationService {
           streamedResponse.statusCode >= 300) {
         final String errorBody = await streamedResponse.stream.bytesToString();
         final String detail = _extractErrorMessage(errorBody);
+        if (allowFormatDowngrade &&
+            _isResponseFormatUnsupported(
+              streamedResponse.statusCode,
+              errorBody,
+              detail,
+            )) {
+          if (sessionRequestCount.value > 0) {
+            sessionRequestCount.value -= 1;
+          }
+          throw _ResponseFormatUnsupportedException(
+            streamedResponse.statusCode,
+            detail,
+          );
+        }
         throw MangaTranslationException(
           detail.isEmpty
               ? '接口返回错误（HTTP ${streamedResponse.statusCode}）'
@@ -669,34 +755,97 @@ class MangaTranslationService {
       throw const MangaTranslationException('无法读取当前漫画图片内容');
     }
     final Uri endpoint = _resolveChatCompletionsUri(preferences.baseUrl);
-    return _postChatCompletion(
-      endpoint: endpoint,
-      apiKey: preferences.apiKey.trim(),
-      payload: _buildImagePayload(
-        imageBytes: imageBytes,
-        preferences: preferences,
-        stream: false,
-      ),
-      countAsTranslation: true,
-    );
+    final String formatKey = _formatEndpointKey(endpoint, preferences);
+    _StructuredFormatMode mode =
+        _endpointFormatModes[formatKey] ?? _StructuredFormatMode.jsonSchema;
+
+    while (true) {
+      try {
+        final String rawResult = await _postChatCompletion(
+          endpoint: endpoint,
+          apiKey: preferences.apiKey.trim(),
+          payload: _buildImagePayload(
+            imageBytes: imageBytes,
+            preferences: preferences,
+            stream: false,
+            formatMode: mode,
+          ),
+          countAsTranslation: true,
+          allowFormatDowngrade: mode != _StructuredFormatMode.none,
+        );
+        _endpointFormatModes[formatKey] = mode;
+        return _canonicalizeOutput(rawResult);
+      } on _ResponseFormatUnsupportedException {
+        if (mode == _StructuredFormatMode.none) {
+          rethrow;
+        }
+        mode = _nextDowngradedMode(mode);
+        _endpointFormatModes[formatKey] = mode;
+      }
+    }
+  }
+
+  Map<String, Object?>? _responseFormatFor(_StructuredFormatMode mode) {
+    switch (mode) {
+      case _StructuredFormatMode.jsonSchema:
+        return <String, Object?>{
+          'type': 'json_schema',
+          'json_schema': <String, Object?>{
+            'name': 'manga_page_translation',
+            'strict': true,
+            'schema': <String, Object?>{
+              'type': 'object',
+              'properties': <String, Object?>{
+                'items': <String, Object?>{
+                  'type': 'array',
+                  'description': '按漫画实际分镜阅读顺序排列的所有文字条目；若画面无文字则返回空数组 []',
+                  'items': <String, Object?>{
+                    'type': 'object',
+                    'properties': <String, Object?>{
+                      'type': <String, Object?>{
+                        'type': 'string',
+                        'enum': <String>['dialogue', 'narration', 'sfx'],
+                      },
+                      'text': <String, Object?>{'type': 'string'},
+                    },
+                    'required': <String>['type', 'text'],
+                    'additionalProperties': false,
+                  },
+                },
+              },
+              'required': <String>['items'],
+              'additionalProperties': false,
+            },
+          },
+        };
+      case _StructuredFormatMode.jsonObject:
+        return <String, Object?>{'type': 'json_object'};
+      case _StructuredFormatMode.none:
+        return null;
+    }
   }
 
   Map<String, Object?> _buildImagePayload({
     required Uint8List imageBytes,
     required AiTranslationPreferences preferences,
     required bool stream,
+    required _StructuredFormatMode formatMode,
   }) {
     final String mimeType = _detectMimeType(imageBytes);
     final String base64Image = base64Encode(imageBytes);
     final String prompt = _buildPrompt(preferences);
+    final Map<String, Object?>? responseFormat = _responseFormatFor(formatMode);
     return <String, Object?>{
       'model': preferences.model.trim(),
       if (stream) 'stream': true,
+      if (responseFormat != null) 'response_format': responseFormat,
       'messages': <Map<String, Object?>>[
         <String, Object?>{
           'role': 'system',
           'content':
-              '你是专业的漫画逐字翻译助手。严格按漫画实际分镜阅读顺序（日漫从右到左、从上到下；条漫从上到下）忠实逐字翻译画面文字，不做多余解释或改写。',
+              '你是专业的漫画逐字翻译助手。严格按漫画实际分镜阅读顺序（日漫从右到左、从上到下；条漫从上到下）忠实逐字翻译画面中的全部文字，不做多余解释、概括或改写。'
+              '必须严格只输出合法的 JSON 对象：{"items":[{"type":"dialogue"|"narration"|"sfx","text":"译文"}]}；'
+              'type 仅限 dialogue（对白）、narration（旁白/注释）、sfx（拟声/音效）。若本页无文字，必须返回 {"items":[]}。不要输出 Markdown 代码块或任何额外说明。',
         },
         <String, Object?>{
           'role': 'user',
@@ -720,6 +869,7 @@ class MangaTranslationService {
     required String apiKey,
     required Map<String, Object?> payload,
     required bool countAsTranslation,
+    bool allowFormatDowngrade = false,
   }) async {
     if (countAsTranslation) {
       sessionRequestCount.value += 1;
@@ -750,6 +900,17 @@ class MangaTranslationService {
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       final String detail = _extractErrorMessage(responseBody);
+      if (allowFormatDowngrade &&
+          _isResponseFormatUnsupported(
+            response.statusCode,
+            responseBody,
+            detail,
+          )) {
+        if (countAsTranslation && sessionRequestCount.value > 0) {
+          sessionRequestCount.value -= 1;
+        }
+        throw _ResponseFormatUnsupportedException(response.statusCode, detail);
+      }
       throw MangaTranslationException(
         detail.isEmpty
             ? '接口返回错误（HTTP ${response.statusCode}）'
@@ -877,14 +1038,19 @@ class MangaTranslationService {
     return uri;
   }
 
+  static String defaultPromptFor(String targetLanguage) {
+    final String target = targetLanguage.trim().isEmpty
+        ? AiTranslationPreferences.defaultTargetLanguage
+        : targetLanguage.trim();
+    return '请严格按照漫画实际分镜阅读顺序（日漫从右到左、从上到下；条漫从上到下），'
+        '将图中所有对白、旁白和拟声文字忠实逐字翻译为$target，不要意译、不要增删内容，并严格按 JSON 结构输出。';
+  }
+
   String _buildPrompt(AiTranslationPreferences preferences) {
     if (preferences.customPrompt.trim().isNotEmpty) {
       return preferences.customPrompt.trim();
     }
-    final String target = _normalizedTargetLanguage(preferences);
-    return '请严格按照漫画实际分镜阅读顺序（日漫从右到左、从上到下；条漫从上到下），'
-        '将图中所有对白和旁白忠实逐字翻译为$target，不要意译、不要增删内容，按编号逐条输出（1. ...）。'
-        '无文字则回复“本页无对白文字”。';
+    return defaultPromptFor(_normalizedTargetLanguage(preferences));
   }
 
   String _extractMessageContent(Object? content) {
@@ -964,6 +1130,19 @@ class MangaTranslationService {
       _memoryCache.remove(_memoryCache.keys.first);
     }
   }
+}
+
+enum _StructuredFormatMode { jsonSchema, jsonObject, none }
+
+class _ResponseFormatUnsupportedException implements Exception {
+  const _ResponseFormatUnsupportedException(this.statusCode, this.message);
+
+  final int statusCode;
+  final String message;
+
+  @override
+  String toString() =>
+      message.isEmpty ? 'HTTP $statusCode' : 'HTTP $statusCode: $message';
 }
 
 class _PrefetchTask {

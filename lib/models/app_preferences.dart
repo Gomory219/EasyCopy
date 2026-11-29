@@ -470,6 +470,8 @@ class ReaderPreferences {
 
 enum AiTranslationPrefetchMode { disabled, byPage, byChapter }
 
+enum AiTranslationDockPosition { bottom, top }
+
 @immutable
 class AiTranslationPreferences {
   const AiTranslationPreferences({
@@ -483,6 +485,10 @@ class AiTranslationPreferences {
     this.prefetchPageCount = defaultPrefetchPageCount,
     this.prefetchChapterCount = defaultPrefetchChapterCount,
     this.prefetchConcurrency = defaultPrefetchConcurrency,
+    this.overlayFontSize = defaultOverlayFontSize,
+    this.overlayOpacity = defaultOverlayOpacity,
+    this.overlayMaxHeightRatio = defaultOverlayMaxHeightRatio,
+    this.dockPosition = AiTranslationDockPosition.bottom,
   });
 
   factory AiTranslationPreferences.fromJson(Map<String, Object?> json) {
@@ -525,6 +531,29 @@ class AiTranslationPreferences {
       prefetchPageCount: parsedPageCount,
       prefetchChapterCount: parsedChapterCount,
       prefetchConcurrency: parsedConcurrency,
+      overlayFontSize: _clampDouble(
+        json['overlayFontSize'],
+        minOverlayFontSize,
+        maxOverlayFontSize,
+        defaultOverlayFontSize,
+      ),
+      overlayOpacity: _clampDouble(
+        json['overlayOpacity'],
+        minOverlayOpacity,
+        maxOverlayOpacity,
+        defaultOverlayOpacity,
+      ),
+      overlayMaxHeightRatio: _clampDouble(
+        json['overlayMaxHeightRatio'],
+        minOverlayMaxHeightRatio,
+        maxOverlayMaxHeightRatio,
+        defaultOverlayMaxHeightRatio,
+      ),
+      dockPosition: _enumValue<AiTranslationDockPosition>(
+        AiTranslationDockPosition.values,
+        json['dockPosition'],
+        AiTranslationDockPosition.bottom,
+      ),
     );
   }
 
@@ -541,12 +570,34 @@ class AiTranslationPreferences {
     return parsed.clamp(minValue, maxValue).toInt();
   }
 
+  static double _clampDouble(
+    Object? rawValue,
+    double minValue,
+    double maxValue,
+    double fallback,
+  ) {
+    final double? parsed = rawValue is num
+        ? rawValue.toDouble()
+        : double.tryParse((rawValue as String?)?.trim() ?? '');
+    if (parsed == null || !parsed.isFinite) return fallback;
+    return parsed.clamp(minValue, maxValue).toDouble();
+  }
+
   static const String defaultBaseUrl = 'https://api.openai.com/v1';
   static const String defaultModel = 'gpt-4o-mini';
   static const String defaultTargetLanguage = '简体中文';
   static const int defaultPrefetchPageCount = 1;
   static const int defaultPrefetchChapterCount = 0;
   static const int defaultPrefetchConcurrency = 2;
+  static const double minOverlayFontSize = 11.5;
+  static const double maxOverlayFontSize = 19.0;
+  static const double defaultOverlayFontSize = 13.5;
+  static const double minOverlayOpacity = 0.45;
+  static const double maxOverlayOpacity = 0.98;
+  static const double defaultOverlayOpacity = 0.86;
+  static const double minOverlayMaxHeightRatio = 0.16;
+  static const double maxOverlayMaxHeightRatio = 0.56;
+  static const double defaultOverlayMaxHeightRatio = 0.28;
 
   final bool enabled;
   final String baseUrl;
@@ -558,6 +609,10 @@ class AiTranslationPreferences {
   final int prefetchPageCount;
   final int prefetchChapterCount;
   final int prefetchConcurrency;
+  final double overlayFontSize;
+  final double overlayOpacity;
+  final double overlayMaxHeightRatio;
+  final AiTranslationDockPosition dockPosition;
 
   bool get isConfigured =>
       baseUrl.trim().isNotEmpty &&
@@ -575,6 +630,10 @@ class AiTranslationPreferences {
     int? prefetchPageCount,
     int? prefetchChapterCount,
     int? prefetchConcurrency,
+    double? overlayFontSize,
+    double? overlayOpacity,
+    double? overlayMaxHeightRatio,
+    AiTranslationDockPosition? dockPosition,
   }) {
     return AiTranslationPreferences(
       enabled: enabled ?? this.enabled,
@@ -587,6 +646,20 @@ class AiTranslationPreferences {
       prefetchPageCount: prefetchPageCount ?? this.prefetchPageCount,
       prefetchChapterCount: prefetchChapterCount ?? this.prefetchChapterCount,
       prefetchConcurrency: prefetchConcurrency ?? this.prefetchConcurrency,
+      overlayFontSize: (overlayFontSize ?? this.overlayFontSize).clamp(
+        minOverlayFontSize,
+        maxOverlayFontSize,
+      ),
+      overlayOpacity: (overlayOpacity ?? this.overlayOpacity).clamp(
+        minOverlayOpacity,
+        maxOverlayOpacity,
+      ),
+      overlayMaxHeightRatio:
+          (overlayMaxHeightRatio ?? this.overlayMaxHeightRatio).clamp(
+            minOverlayMaxHeightRatio,
+            maxOverlayMaxHeightRatio,
+          ),
+      dockPosition: dockPosition ?? this.dockPosition,
     );
   }
 
@@ -602,8 +675,50 @@ class AiTranslationPreferences {
       'prefetchPageCount': prefetchPageCount,
       'prefetchConcurrency': prefetchConcurrency,
       'prefetchChapterCount': prefetchChapterCount,
+      'overlayFontSize': overlayFontSize,
+      'overlayOpacity': overlayOpacity,
+      'overlayMaxHeightRatio': overlayMaxHeightRatio,
+      'dockPosition': _enumName(dockPosition),
     };
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is AiTranslationPreferences &&
+        other.enabled == enabled &&
+        other.baseUrl == baseUrl &&
+        other.apiKey == apiKey &&
+        other.model == model &&
+        other.targetLanguage == targetLanguage &&
+        other.customPrompt == customPrompt &&
+        other.prefetchMode == prefetchMode &&
+        other.prefetchPageCount == prefetchPageCount &&
+        other.prefetchChapterCount == prefetchChapterCount &&
+        other.prefetchConcurrency == prefetchConcurrency &&
+        other.overlayFontSize == overlayFontSize &&
+        other.overlayOpacity == overlayOpacity &&
+        other.overlayMaxHeightRatio == overlayMaxHeightRatio &&
+        other.dockPosition == dockPosition;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    enabled,
+    baseUrl,
+    apiKey,
+    model,
+    targetLanguage,
+    customPrompt,
+    prefetchMode,
+    prefetchPageCount,
+    prefetchChapterCount,
+    prefetchConcurrency,
+    overlayFontSize,
+    overlayOpacity,
+    overlayMaxHeightRatio,
+    dockPosition,
+  );
 }
 
 @immutable

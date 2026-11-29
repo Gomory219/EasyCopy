@@ -257,7 +257,12 @@ extension _ReaderSettingsSheet on ReaderScreenState {
                                     ),
                                   ],
                                 ),
-                                const SizedBox(height: 24),
+                                const SizedBox(height: 16),
+                                _buildAiTranslationSettingsSection(
+                                  context,
+                                  preferencesController,
+                                ),
+                                const SizedBox(height: 16),
                                 SettingsSection(
                                   children: <Widget>[
                                     if (!isLocalComic(widget.page.uri))
@@ -428,34 +433,6 @@ extension _ReaderSettingsSheet on ReaderScreenState {
                                     ),
                                   ],
                                 ),
-                                if (preferencesController
-                                    .aiTranslationPreferences
-                                    .isConfigured) ...<Widget>[
-                                  const SizedBox(height: 12),
-                                  SettingsSection(
-                                    children: <Widget>[
-                                      SettingsSwitchRow(
-                                        label: 'AI 漫画翻译浮层',
-                                        value: preferencesController
-                                            .aiTranslationPreferences
-                                            .enabled,
-                                        onChanged: (bool value) {
-                                          unawaited(
-                                            preferencesController
-                                                .updateAiTranslationPreferences(
-                                                  (
-                                                    AiTranslationPreferences
-                                                    current,
-                                                  ) => current.copyWith(
-                                                    enabled: value,
-                                                  ),
-                                                ),
-                                          );
-                                        },
-                                      ),
-                                    ],
-                                  ),
-                                ],
                               ],
                             ),
                           ),
@@ -469,6 +446,96 @@ extension _ReaderSettingsSheet on ReaderScreenState {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildAiTranslationSettingsSection(
+    BuildContext context,
+    AppPreferencesController preferencesController,
+  ) {
+    final AiTranslationPreferences aiPrefs =
+        preferencesController.aiTranslationPreferences;
+    final ColorScheme colorScheme = Theme.of(context).colorScheme;
+
+    void openTranslationConfig() {
+      Navigator.of(context).pop();
+      unawaited(
+        Navigator.of(this.context).push(
+          MaterialPageRoute<void>(
+            builder: (BuildContext context) => AiTranslationSettingsPage(
+              preferencesController: preferencesController,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SettingsSection(
+      children: <Widget>[
+        if (aiPrefs.isConfigured)
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: SettingsSwitchRow(
+                  label: 'AI 漫画翻译',
+                  value: aiPrefs.enabled,
+                  onChanged: (bool value) {
+                    unawaited(
+                      preferencesController.updateAiTranslationPreferences(
+                        (AiTranslationPreferences current) =>
+                            current.copyWith(enabled: value),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              IconButton(
+                tooltip: '翻译配置',
+                onPressed: openTranslationConfig,
+                icon: Icon(
+                  Icons.tune_rounded,
+                  size: 19,
+                  color: colorScheme.onSurface.withValues(alpha: 0.72),
+                ),
+              ),
+            ],
+          )
+        else
+          InkWell(
+            onTap: openTranslationConfig,
+            borderRadius: BorderRadius.circular(12),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'AI 漫画翻译',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: colorScheme.onSurface,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '未配置',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: colorScheme.onSurface.withValues(alpha: 0.56),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 19,
+                    color: colorScheme.onSurface.withValues(alpha: 0.56),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

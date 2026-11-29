@@ -24,9 +24,9 @@ class AiTranslationSettingsPage extends StatefulWidget {
 
 class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
   static const List<String> _presetModels = <String>[
+    'gemini-2.5-flash',
     'gpt-4o-mini',
     'qwen-vl-max',
-    'gemini-2.5-flash',
     'Pro/Qwen/Qwen2.5-VL-72B-Instruct',
   ];
   static const List<int> _prefetchPageChoices = <int>[1, 2, 3, 5];
@@ -75,6 +75,9 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
       text: prefs.targetLanguage,
     );
     _customPromptController = TextEditingController(text: prefs.customPrompt);
+    _apiKeyController.addListener(_handleSensitiveFieldChanged);
+    _modelController.addListener(_handleModelFieldChanged);
+    _customPromptController.addListener(_handlePromptFieldChanged);
     for (final TextEditingController controller in <TextEditingController>[
       _baseUrlController,
       _apiKeyController,
@@ -87,11 +90,23 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
     unawaited(_loadCacheStats());
   }
 
+  void _handleSensitiveFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _handleModelFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _handlePromptFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     _autoSaveTimer?.cancel();
     if (_hasPendingTextSave) {
-      _persistDraftNow();
+      _persistDraftNow(allowDisableWhenIncomplete: true);
     }
     _baseUrlController.dispose();
     _apiKeyController.dispose();
@@ -105,22 +120,35 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
     _hasPendingTextSave = true;
     _autoSaveTimer?.cancel();
     _autoSaveTimer = Timer(const Duration(milliseconds: 400), () {
-      _persistDraftNow();
+      _persistDraftNow(allowDisableWhenIncomplete: false);
     });
   }
 
-  void _persistDraftNow() {
+  void _persistDraftNow({bool allowDisableWhenIncomplete = true}) {
     _autoSaveTimer?.cancel();
-    _hasPendingTextSave = false;
     final AiTranslationPreferences draft = _buildDraft();
-    final AiTranslationPreferences normalized =
-        draft.enabled && !draft.isConfigured
-        ? draft.copyWith(enabled: false)
-        : draft;
+    if (draft.enabled && !draft.isConfigured) {
+      if (!allowDisableWhenIncomplete) {
+        // 编辑期间用户可能暂时清空 API Key 准备粘贴，不要在后台静默把开关关掉。
+        return;
+      }
+      _hasPendingTextSave = false;
+      final AiTranslationPreferences disabledDraft = draft.copyWith(
+        enabled: false,
+      );
+      if (mounted && _enabled) {
+        setState(() => _enabled = false);
+      }
+      unawaited(
+        widget.preferencesController.updateAiTranslationPreferences(
+          (_) => disabledDraft,
+        ),
+      );
+      return;
+    }
+    _hasPendingTextSave = false;
     unawaited(
-      widget.preferencesController.updateAiTranslationPreferences(
-        (_) => normalized,
-      ),
+      widget.preferencesController.updateAiTranslationPreferences((_) => draft),
     );
   }
 
@@ -130,6 +158,42 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
         .stats();
     if (!mounted) return;
     setState(() => _cacheStats = stats);
+  }
+
+  Future<void> _confirmAndClearCache() async {
+    final MangaTranslationCacheStats? stats = _cacheStats;
+    final int count = stats?.entryCount ?? 0;
+    if (count == 0) return;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext dialogContext) {
+        final ColorScheme scheme = Theme.of(dialogContext).colorScheme;
+        return AlertDialog(
+          title: const Text('清空译文缓存'),
+          content: Text(
+            '将删除本地已保存的 $count 页译文（${_formatBytes(stats?.sizeBytes ?? 0)}），'
+            '后续阅读对应页面需要重新请求接口。',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: scheme.error,
+                foregroundColor: scheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('清空'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed == true && mounted) {
+      await _clearCache();
+    }
   }
 
   Future<void> _clearCache() async {
@@ -158,7 +222,7 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
     final String baseUrl = _baseUrlController.text.trim();
     final String model = _modelController.text.trim();
     final String targetLanguage = _targetLanguageController.text.trim();
-    return AiTranslationPreferences(
+    return widget.preferencesController.aiTranslationPreferences.copyWith(
       enabled: _enabled,
       baseUrl: baseUrl.isEmpty
           ? AiTranslationPreferences.defaultBaseUrl
@@ -276,6 +340,10 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
                       decoration: InputDecoration(
                         labelText: 'API Key',
                         hintText: 'sk-...',
+                        errorText:
+                            _enabled && _apiKeyController.text.trim().isEmpty
+                            ? '已启用翻译，请填写 API Key'
+                            : null,
                         border: const OutlineInputBorder(),
                         suffixIcon: IconButton(
                           tooltip: _obscureApiKey ? '显示 API Key' : '隐藏 API Key',
@@ -295,7 +363,7 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
                       decoration: const InputDecoration(
                         labelText: '模型',
                         hintText:
-                            'gpt-4o-mini / qwen-vl-max / gemini-2.5-flash',
+                            'gemini-2.5-flash / gpt-4o-mini / qwen-vl-max',
                         border: OutlineInputBorder(),
                       ),
                     ),
@@ -305,15 +373,20 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
                       runSpacing: 6,
                       children: _presetModels
                           .map(
-                            (String preset) => ActionChip(
+                            (String preset) => ChoiceChip(
                               label: Text(
                                 preset,
                                 style: const TextStyle(fontSize: 12),
                               ),
                               visualDensity: VisualDensity.compact,
-                              onPressed: () => setState(
-                                () => _modelController.text = preset,
-                              ),
+                              selected: _modelController.text.trim() == preset,
+                              onSelected: (_) => setState(() {
+                                _modelController.text = preset;
+                                _modelController.selection =
+                                    TextSelection.collapsed(
+                                      offset: preset.length,
+                                    );
+                              }),
                             ),
                           )
                           .toList(growable: false),
@@ -334,7 +407,43 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
                       maxLines: 4,
                       decoration: const InputDecoration(
                         labelText: '自定义提示词（可选）',
+                        hintText: '留空则使用默认逐字漫画翻译提示词',
                         border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                        ),
+                        onPressed: () {
+                          final bool hasCustom = _customPromptController.text
+                              .trim()
+                              .isNotEmpty;
+                          if (hasCustom) {
+                            _customPromptController.clear();
+                          } else {
+                            final String preset =
+                                MangaTranslationService.defaultPromptFor(
+                                  _targetLanguageController.text,
+                                );
+                            _customPromptController.text = preset;
+                            _customPromptController.selection =
+                                TextSelection.collapsed(offset: preset.length);
+                          }
+                        },
+                        child: Text(
+                          _customPromptController.text.trim().isNotEmpty
+                              ? '恢复默认'
+                              : '填入默认提示词',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
                       ),
                     ),
                     if (_testStatus != null) ...<Widget>[
@@ -635,7 +744,7 @@ class _AiTranslationSettingsPageState extends State<AiTranslationSettingsPage> {
                           _isClearingCache ||
                               (_cacheStats?.entryCount ?? 0) == 0
                           ? null
-                          : () => unawaited(_clearCache()),
+                          : () => unawaited(_confirmAndClearCache()),
                       icon: _isClearingCache
                           ? const SizedBox(
                               width: 14,

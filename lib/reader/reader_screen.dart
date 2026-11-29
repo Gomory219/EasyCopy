@@ -29,6 +29,7 @@ import 'package:reader/services/reader_comment_utils.dart';
 import 'package:reader/services/reader_history_recorder.dart';
 import 'package:reader/services/site_session.dart';
 import 'package:reader/utils/platform_capabilities.dart';
+import 'package:reader/widgets/ai_translation_settings_page.dart';
 import 'package:reader/widgets/responsive_layout.dart';
 import 'package:reader/widgets/settings_ui.dart';
 import 'package:reader/widgets/top_notice.dart';
@@ -548,7 +549,10 @@ class ReaderScreenState extends State<ReaderScreen> {
         itemBuilder: (BuildContext context, int index) {
           if (index >= page.imageUrls.length) {
             return showCommentTail
-                ? _buildReaderCommentTailPage(context, page)
+                ? KeyedSubtree(
+                    key: _controller.commentTailKey,
+                    child: _buildReaderCommentTailPage(context, page),
+                  )
                 : _buildReaderNextChapterFooter(context, page);
           }
           return Padding(
@@ -990,6 +994,53 @@ class ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  bool _isReaderOnCommentSection(ReaderPageData page) {
+    final int imageCount = page.imageUrls.length;
+    if (imageCount == 0) return false;
+    if (_controller.isBook) {
+      final List<BookSpread> spreads = _controller.bookPages;
+      final int spreadIndex = _controller.bookIndexFor(
+        _controller.currentPageIndex,
+      );
+      return spreadIndex >= 0 &&
+          spreadIndex < spreads.length &&
+          spreads[spreadIndex].start >= imageCount;
+    }
+    if (_controller.isPaged) {
+      return _controller.currentPageIndex >= imageCount;
+    }
+    return _controller.isCommentTailVisible;
+  }
+
+  List<int> _visibleTranslationPageIndices(
+    ReaderPageData page, {
+    required bool isOnCommentSection,
+  }) {
+    final int imageCount = page.imageUrls.length;
+    if (imageCount == 0 || isOnCommentSection) {
+      return const <int>[];
+    }
+    if (_controller.isBook) {
+      final List<BookSpread> spreads = _controller.bookPages;
+      final int spreadIndex = _controller.bookIndexFor(
+        _controller.currentPageIndex,
+      );
+      if (spreadIndex >= 0 && spreadIndex < spreads.length) {
+        final BookSpread spread = spreads[spreadIndex];
+        final List<int> indices = <int>[
+          for (int i = spread.start; i < spread.end && i < imageCount; i++) i,
+        ];
+        if (indices.isNotEmpty) {
+          return indices;
+        }
+      }
+    }
+    final int rawIndex = _controller.isPaged
+        ? _controller.currentPageIndex
+        : _controller.visibleImageIndex;
+    return <int>[rawIndex.clamp(0, imageCount - 1)];
+  }
+
   bool _isUserDrivenScrollNotification(ScrollNotification notification) {
     if (notification.depth != 0) return false;
     return switch (notification) {
@@ -1150,6 +1201,17 @@ class ReaderScreenState extends State<ReaderScreen> {
           );
         }
 
+        final bool isOnCommentSection = _isReaderOnCommentSection(page);
+        final List<int> visibleTranslationIndices =
+            _visibleTranslationPageIndices(
+              page,
+              isOnCommentSection: isOnCommentSection,
+            );
+        final bool suppressTranslationOverlay =
+            _controller.isChapterControlsVisible ||
+            isOnCommentSection ||
+            page.imageUrls.isEmpty;
+
         return AnimatedOpacity(
           opacity: widget.isExitTransitionActive ? 0 : 1,
           duration: _readerExitFadeDuration,
@@ -1174,9 +1236,11 @@ class ReaderScreenState extends State<ReaderScreen> {
                     _buildReaderOverlay(context, page),
                     ReaderTranslationOverlay(
                       page: page,
-                      currentImageIndex: _controller.isPaged
-                          ? _controller.currentPageIndex
-                          : _controller.visibleImageIndex,
+                      visiblePageIndices: visibleTranslationIndices,
+                      suppressed: suppressTranslationOverlay,
+                      isRightToLeft:
+                          _controller.preferences.readingDirection ==
+                          ReaderReadingDirection.rightToLeft,
                       preferencesController: _controller.preferencesController,
                     ),
                     _buildChapterControlsOverlay(context, page),

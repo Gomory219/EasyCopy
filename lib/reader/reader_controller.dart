@@ -113,6 +113,7 @@ class ReaderController extends ChangeNotifier {
   double Function(int index)? imageOffset;
   final ScrollController scrollController = ScrollController();
   final GlobalKey viewportKey = GlobalKey();
+  final GlobalKey commentTailKey = GlobalKey();
   final Map<int, ScrollController> _pagedScrollControllers =
       <int, ScrollController>{};
   final Map<int, GlobalKey> _imageItemKeys = <int, GlobalKey>{};
@@ -146,6 +147,7 @@ class ReaderController extends ChangeNotifier {
 
   bool _isSettingsOpen = false;
   bool _isChapterControlsVisible = false;
+  bool _isCommentTailVisible = false;
   int? _batteryLevel;
 
   ReaderPageData? get page => _page;
@@ -197,6 +199,8 @@ class ReaderController extends ChangeNotifier {
   bool get isSettingsOpen => _isSettingsOpen;
 
   bool get isChapterControlsVisible => _isChapterControlsVisible;
+
+  bool get isCommentTailVisible => _isCommentTailVisible;
 
   TextEditingController get commentController => _comments.textController;
 
@@ -696,6 +700,7 @@ class ReaderController extends ChangeNotifier {
       _lastScheduledProgressPosition = null;
       _visibleIndexUpdateQueued = false;
       _isChapterControlsVisible = false;
+      _isCommentTailVisible = false;
       _disposePagedScrollControllers();
       _imageItemKeys.clear();
       _imageAspectRatios.clear();
@@ -1154,11 +1159,27 @@ class ReaderController extends ChangeNotifier {
         bestIndex = entry.key;
       }
     }
-    if (bestIndex == _visibleImageIndex) return;
+    bool commentVisible = false;
+    final BuildContext? commentContext = commentTailKey.currentContext;
+    if (commentContext != null) {
+      final RenderObject? commentRender = commentContext.findRenderObject();
+      if (commentRender is RenderBox && commentRender.attached) {
+        final double commentTop = commentRender.localToGlobal(Offset.zero).dy;
+        final double viewportBottom =
+            viewportTop + viewportRenderObject.size.height;
+        commentVisible = commentTop < viewportBottom - 48;
+      }
+    }
+    final bool indexChanged = bestIndex != _visibleImageIndex;
+    final bool commentChanged = commentVisible != _isCommentTailVisible;
+    if (!indexChanged && !commentChanged) return;
     _visibleImageIndex = bestIndex;
-    final ReaderPageData? currentPage = _page;
-    if (currentPage != null) {
-      _refreshReaderPrefetchWindow(currentPage, bestIndex);
+    _isCommentTailVisible = commentVisible;
+    if (indexChanged) {
+      final ReaderPageData? currentPage = _page;
+      if (currentPage != null) {
+        _refreshReaderPrefetchWindow(currentPage, bestIndex);
+      }
     }
     if (!_disposed) notifyListeners();
   }
