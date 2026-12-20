@@ -2,14 +2,23 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show ValueListenable, listEquals;
 import 'package:flutter/gestures.dart'
-    show PointerScrollEvent, PointerSignalEvent;
+    show
+        DragStartBehavior,
+        GestureBinding,
+        PanGestureRecognizer,
+        PointerDeviceKind,
+        PointerScrollEvent,
+        PointerSignalEvent,
+        TapGestureRecognizer,
+        VelocityTracker;
 import 'package:flutter/material.dart';
 import 'package:reader/models/app_preferences.dart';
 import 'package:reader/models/manga_translation_result.dart';
 import 'package:reader/models/page_models.dart';
 import 'package:reader/services/app_preferences_controller.dart';
+import 'package:reader/services/manga_translation_cache_store.dart';
 import 'package:reader/services/manga_translation_service.dart';
 import 'package:reader/services/uri_keys.dart';
 import 'package:reader/widgets/ai_translation_settings_page.dart';
@@ -35,46 +44,18 @@ class ReaderTranslationOverlay extends StatefulWidget {
       _ReaderTranslationOverlayState();
 }
 
-class _PageTranslationState {
-  const _PageTranslationState({
-    this.isLoading = false,
-    this.translatedText,
-    this.errorMessage,
-  });
-
-  final bool isLoading;
-  final String? translatedText;
-  final String? errorMessage;
-
-  _PageTranslationState copyWith({
-    bool? isLoading,
-    String? translatedText,
-    bool clearText = false,
-    String? errorMessage,
-    bool clearError = false,
-  }) {
-    return _PageTranslationState(
-      isLoading: isLoading ?? this.isLoading,
-      translatedText: clearText
-          ? null
-          : (translatedText ?? this.translatedText),
-      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
-    );
-  }
-}
-
-class _HeaderGatedScrollPhysics extends BouncingScrollPhysics {
+class _HeaderGatedScrollPhysics extends ClampingScrollPhysics {
   const _HeaderGatedScrollPhysics({
-    required this.blockScrollDown,
+    required this.shouldBlockScrollDown,
     super.parent,
   });
 
-  final bool blockScrollDown;
+  final bool Function() shouldBlockScrollDown;
 
   @override
   _HeaderGatedScrollPhysics applyTo(ScrollPhysics? ancestor) {
     return _HeaderGatedScrollPhysics(
-      blockScrollDown: blockScrollDown,
+      shouldBlockScrollDown: shouldBlockScrollDown,
       parent: buildParent(ancestor),
     );
   }
@@ -82,7 +63,7 @@ class _HeaderGatedScrollPhysics extends BouncingScrollPhysics {
   @override
   double applyPhysicsToUserOffset(ScrollMetrics position, double offset) {
     // offset < 0 表示手指向滑（向下翻内容）：头部未隐藏前禁止正文下滚。
-    if (blockScrollDown && offset < 0) {
+    if (shouldBlockScrollDown() && offset < 0) {
       return 0.0;
     }
     return super.applyPhysicsToUserOffset(position, offset);
@@ -91,26 +72,35 @@ class _HeaderGatedScrollPhysics extends BouncingScrollPhysics {
   @override
   double applyBoundaryConditions(ScrollMetrics position, double value) {
     // value > position.pixels 表示尝试向下滚动（如鼠标滚轮）。
-    if (blockScrollDown && value > position.pixels) {
+    if (shouldBlockScrollDown() && value > position.pixels) {
       return value - position.pixels;
     }
     return super.applyBoundaryConditions(position, value);
+  }
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    // 头部隐藏手势抬手时掐断向下惯性飞滑，防止松手后正文自己往下滚。
+    if (shouldBlockScrollDown() && velocity > 0) {
+      return null;
+    }
+    return super.createBallisticSimulation(position, velocity);
   }
 }
 
 class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   static const Duration _pageChangeDebounce = Duration(milliseconds: 450);
-  static const Duration _loadingRevealDelay = Duration(milliseconds: 90);
   static const Duration _wheelHideCooldown = Duration(milliseconds: 260);
   static const double _desktopCardWidth = 344;
 
   final ScrollController _bodyScrollController = ScrollController();
   final Map<int, Timer> _debounceTimers = <int, Timer>{};
-  final Map<int, Timer> _loadingRevealTimers = <int, Timer>{};
-  final Map<int, StreamSubscription<String>> _streamSubscriptions =
-      <int, StreamSubscription<String>>{};
-  final Map<int, _PageTranslationState> _pageStates =
-      <int, _PageTranslationState>{};
+  final Map<int, ValueListenable<MangaPageLiveState>> _watchedPageStates =
+      <int, ValueListenable<MangaPageLiveState>>{};
+  final Set<int> _probingSqlitePages = <int>{};
 
   int _requestGeneration = 0;
   int _activePrefetchSessionToken = -1;
@@ -122,21 +112,27 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   bool _appearanceOpen = false;
   int _manualPageOffset = 0;
 
-  // 译文框内滚动门控状态：头部隐藏后，下一次手势/滚轮才滚动正文。
+  // 译文框内滚动门控状态：
+  // 1) 向下翻：先隐藏头部，本次手势/冷却期内不滚动正文，下次再滚；
+  // 2) 向上翻：先正常滚回顶部停住卡一下，已在顶部后再次上拉/滚轮才显示头部。
   bool _blockScrollDownUntilPointerUp = false;
+  bool _pointerStartedAtTop = true;
   DateTime? _wheelHideCooldownUntil;
+  DateTime? _wheelTopCooldownUntil;
   Timer? _wheelCooldownTimer;
   int? _activePointerId;
   double _pointerDragAccumDy = 0;
+  bool _horizontalSwipeActive = false;
+  double _horizontalDragOffset = 0;
 
   // 交互拖拽定位与实时预览值（拖拽结束后再持久化，避免高频写盘）。
   double? _liveFontSize;
   double? _liveOpacity;
-  double? _liveMaxHeightRatio;
   Offset? _desktopOffset;
+  Offset? _desktopDragStartOffset;
+  Offset? _desktopDragStartPointer;
   bool _pillOnRight = true;
   double? _pillTop;
-  double? _pillDraggingLeft;
 
   AiTranslationPreferences _lastConfig = const AiTranslationPreferences();
 
@@ -144,6 +140,14 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     final DateTime? until = _wheelHideCooldownUntil;
     return until != null && DateTime.now().isBefore(until);
   }
+
+  bool get _inWheelTopCooldown {
+    final DateTime? until = _wheelTopCooldownUntil;
+    return until != null && DateTime.now().isBefore(until);
+  }
+
+  bool get _isBodyAtTop =>
+      !_bodyScrollController.hasClients || _bodyScrollController.offset <= 0.5;
 
   bool get _shouldBlockScrollDown =>
       _headerVisible || _blockScrollDownUntilPointerUp || _inWheelCooldown;
@@ -153,7 +157,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     super.initState();
     _lastConfig = widget.preferencesController.aiTranslationPreferences;
     widget.preferencesController.addListener(_handlePreferencesChanged);
-    _scheduleDisplayedPages(immediate: true);
+    _scheduleDisplayedPages(immediate: true, fromInitState: true);
   }
 
   @override
@@ -170,6 +174,9 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     );
     final bool lengthChanged =
         oldWidget.page.imageUrls.length != widget.page.imageUrls.length;
+    if (widget.suppressed && !oldWidget.suppressed) {
+      _handleBodyPointerUpOrCancel(immediate: true);
+    }
     if (chapterChanged) {
       _resetPrefetchState();
       _manualPageOffset = 0;
@@ -184,7 +191,8 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
 
   @override
   void dispose() {
-    _cancelAllActiveRequests();
+    _cancelPendingTimers();
+    _detachWatchedPages();
     _wheelCooldownTimer?.cancel();
     _resetPrefetchState();
     _bodyScrollController.dispose();
@@ -192,19 +200,52 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     super.dispose();
   }
 
-  void _cancelAllActiveRequests() {
+  void _cancelPendingTimers() {
     for (final Timer timer in _debounceTimers.values) {
       timer.cancel();
     }
     _debounceTimers.clear();
-    for (final Timer timer in _loadingRevealTimers.values) {
-      timer.cancel();
+    _probingSqlitePages.clear();
+  }
+
+  void _detachWatchedPages() {
+    for (final ValueListenable<MangaPageLiveState> listenable
+        in _watchedPageStates.values) {
+      listenable.removeListener(_handleWatchedPageChanged);
     }
-    _loadingRevealTimers.clear();
-    for (final StreamSubscription<String> sub in _streamSubscriptions.values) {
-      unawaited(sub.cancel());
+    _watchedPageStates.clear();
+  }
+
+  void _rebindWatchedPages(List<int> indices, AiTranslationPreferences prefs) {
+    _detachWatchedPages();
+    if (!prefs.enabled || !prefs.isConfigured) {
+      return;
     }
-    _streamSubscriptions.clear();
+    for (final int pageIndex in indices) {
+      final String imageUrl = _imageUrlFor(pageIndex);
+      if (imageUrl.isEmpty) continue;
+      final ValueListenable<MangaPageLiveState> listenable =
+          MangaTranslationService.instance.watchPageState(
+            chapterPathKey: _chapterPathKey,
+            pageIndex: pageIndex,
+            imageUrl: imageUrl,
+            preferences: prefs,
+          );
+      listenable.addListener(_handleWatchedPageChanged);
+      _watchedPageStates[pageIndex] = listenable;
+    }
+  }
+
+  void _handleWatchedPageChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _checkPrefetchReady(_resolvedDisplayIndices());
+  }
+
+  bool _isPageBusy(int pageIndex) {
+    final MangaPageLiveState? live = _watchedPageStates[pageIndex]?.value;
+    if (live != null && live.isLoading) return true;
+    return _debounceTimers.containsKey(pageIndex);
   }
 
   void _resetPrefetchState() {
@@ -215,8 +256,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   }
 
   void _resetBodyScroll() {
-    if (_bodyScrollController.hasClients &&
-        _bodyScrollController.offset != 0) {
+    if (_bodyScrollController.hasClients && _bodyScrollController.offset != 0) {
       _bodyScrollController.jumpTo(0);
     }
   }
@@ -230,7 +270,8 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         next.apiKey != _lastConfig.apiKey ||
         next.model != _lastConfig.model ||
         next.targetLanguage != _lastConfig.targetLanguage ||
-        next.customPrompt != _lastConfig.customPrompt;
+        next.customPrompt != _lastConfig.customPrompt ||
+        next.thinkingMode != _lastConfig.thinkingMode;
     final bool prefetchChanged =
         next.prefetchMode != _lastConfig.prefetchMode ||
         next.prefetchPageCount != _lastConfig.prefetchPageCount ||
@@ -239,17 +280,16 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     _lastConfig = next;
     if (!mounted) return;
     if (!next.enabled || !next.isConfigured) {
-      _cancelAllActiveRequests();
+      _cancelPendingTimers();
+      _detachWatchedPages();
       _resetPrefetchState();
       _requestGeneration += 1;
-      setState(() {
-        _pageStates.clear();
-      });
+      setState(() {});
       return;
     }
     if (configChanged) {
       _resetPrefetchState();
-      _scheduleDisplayedPages(immediate: true);
+      _scheduleDisplayedPages(immediate: true, retryErrors: true);
     } else if (prefetchChanged) {
       _resetPrefetchState();
       _prefetchNextPages();
@@ -368,7 +408,9 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         sessionToken: sessionToken,
         targets: targets,
         comicPathKey: _comicPathKey,
+        comicTitle: widget.page.comicTitle,
         chapterPathKey: _chapterPathKey,
+        chapterTitle: widget.page.chapterTitle,
         preferences: prefs,
         referer: widget.page.uri,
       );
@@ -376,7 +418,9 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       sessionToken = MangaTranslationService.instance.startPrefetchSession(
         targets: targets,
         comicPathKey: _comicPathKey,
+        comicTitle: widget.page.comicTitle,
         chapterPathKey: _chapterPathKey,
+        chapterTitle: widget.page.chapterTitle,
         preferences: prefs,
         referer: widget.page.uri,
       );
@@ -425,7 +469,11 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         sessionToken: sessionToken,
         targets: nextTargets,
         comicPathKey: _comicPathKey,
+        comicTitle: nextPage.comicTitle.isNotEmpty
+            ? nextPage.comicTitle
+            : widget.page.comicTitle,
         chapterPathKey: UriKeys.rawPathKey(nextPage.uri),
+        chapterTitle: nextPage.chapterTitle,
         preferences: preferences,
         referer: nextPage.uri,
       );
@@ -437,89 +485,45 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   void _scheduleDisplayedPages({
     required bool immediate,
     bool forceRefresh = false,
+    bool retryErrors = false,
+    bool fromInitState = false,
   }) {
-    _cancelAllActiveRequests();
+    _cancelPendingTimers();
     final int generation = ++_requestGeneration;
     final AiTranslationPreferences prefs =
         widget.preferencesController.aiTranslationPreferences;
-    if (!prefs.enabled || !prefs.isConfigured) {
-      return;
-    }
     final List<int> indices = _resolvedDisplayIndices();
-    if (indices.isEmpty) {
+    _rebindWatchedPages(indices, prefs);
+
+    if (!prefs.enabled || !prefs.isConfigured || indices.isEmpty) {
+      if (!fromInitState && mounted) {
+        setState(() {});
+      }
       return;
     }
 
-    final Map<int, _PageTranslationState> syncReady =
-        <int, _PageTranslationState>{};
-    final List<int> needAsync = <int>[];
-
+    bool allReadySync = true;
     for (final int pageIndex in indices) {
       final String imageUrl = _imageUrlFor(pageIndex);
-      if (imageUrl.isEmpty) {
-        syncReady[pageIndex] = const _PageTranslationState();
-        continue;
-      }
-      if (!forceRefresh) {
-        final String? memCached = MangaTranslationService.instance
-            .cachedMemoryTranslation(
-              chapterPathKey: _chapterPathKey,
-              pageIndex: pageIndex,
-              imageUrl: imageUrl,
-              preferences: prefs,
-            );
-        if (memCached != null) {
-          syncReady[pageIndex] = _PageTranslationState(
-            isLoading: false,
-            translatedText: memCached,
-          );
-          continue;
-        }
-      }
-      needAsync.add(pageIndex);
-    }
+      if (imageUrl.isEmpty) continue;
 
-    if (syncReady.isNotEmpty || forceRefresh) {
-      setState(() {
-        _pageStates.removeWhere((int key, _) => !indices.contains(key));
-        _pageStates.addAll(syncReady);
-        if (forceRefresh) {
-          for (final int pageIndex in needAsync) {
-            _pageStates[pageIndex] = const _PageTranslationState(
-              isLoading: true,
-            );
-          }
-        }
-      });
-    } else {
-      // 仅保留与当前展示页相关的旧状态；不立刻清屏，避免 SQLite 命中时闪烁。
-      _pageStates.removeWhere(
-        (int key, _) => !indices.contains(key) && _pageStates.length > 4,
-      );
-    }
-
-    if (needAsync.isEmpty) {
-      _prefetchNextPages();
-      return;
-    }
-
-    for (final int pageIndex in needAsync) {
-      final String imageUrl = _imageUrlFor(pageIndex);
       if (forceRefresh) {
+        allReadySync = false;
         if (immediate) {
-          _startStreamingForPage(
-            generation: generation,
+          _triggerPageRequest(
             pageIndex: pageIndex,
             imageUrl: imageUrl,
+            prefs: prefs,
             forceRefresh: true,
           );
         } else {
           _debounceTimers[pageIndex] = Timer(_pageChangeDebounce, () {
             if (!mounted || generation != _requestGeneration) return;
-            _startStreamingForPage(
-              generation: generation,
+            _debounceTimers.remove(pageIndex);
+            _triggerPageRequest(
               pageIndex: pageIndex,
               imageUrl: imageUrl,
+              prefs: prefs,
               forceRefresh: true,
             );
           });
@@ -527,144 +531,107 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         continue;
       }
 
-      // 延迟 90ms 再切加载态：SQLite 命中通常只需 1~8ms，直接无缝替换零闪烁。
-      _loadingRevealTimers[pageIndex] = Timer(_loadingRevealDelay, () {
-        if (!mounted || generation != _requestGeneration) return;
-        final _PageTranslationState? existing = _pageStates[pageIndex];
-        if (existing != null &&
-            !existing.isLoading &&
-            (existing.translatedText ?? '').isNotEmpty) {
-          return;
-        }
-        setState(() {
-          _pageStates[pageIndex] = const _PageTranslationState(isLoading: true);
-        });
-      });
+      final MangaPageLiveState live =
+          _watchedPageStates[pageIndex]?.value ?? const MangaPageLiveState();
+      if (live.status == MangaPageLiveStatus.completed) {
+        continue;
+      }
+      if (live.status == MangaPageLiveStatus.loading) {
+        // 该页正在后台预翻或刚才点过「重新翻译」正在流式生成中：
+        // 直接复用全局状态监听，绝不覆盖成旧缓存，也不重复发请求。
+        allReadySync = false;
+        continue;
+      }
+      if (live.status == MangaPageLiveStatus.error && !retryErrors) {
+        allReadySync = false;
+        continue;
+      }
 
+      allReadySync = false;
+      _probingSqlitePages.add(pageIndex);
       unawaited(
         MangaTranslationService.instance
-            .readCachedTranslation(
+            .loadCachedRecord(
               chapterPathKey: _chapterPathKey,
               pageIndex: pageIndex,
               imageUrl: imageUrl,
               preferences: prefs,
             )
-            .then((String? dbCached) {
+            .then((MangaTranslationRecord? dbHit) {
               if (!mounted || generation != _requestGeneration) return;
-              _loadingRevealTimers.remove(pageIndex)?.cancel();
-              if (dbCached != null) {
-                setState(() {
-                  _pageStates.removeWhere(
-                    (int key, _) => !indices.contains(key),
-                  );
-                  _pageStates[pageIndex] = _PageTranslationState(
-                    isLoading: false,
-                    translatedText: dbCached,
-                  );
-                });
-                _checkPrefetchReady(indices);
+              _probingSqlitePages.remove(pageIndex);
+              final MangaPageLiveState currentLive =
+                  _watchedPageStates[pageIndex]?.value ??
+                  const MangaPageLiveState();
+              if (dbHit != null ||
+                  currentLive.status == MangaPageLiveStatus.completed ||
+                  currentLive.status == MangaPageLiveStatus.loading) {
+                setState(() {});
+                _checkPrefetchReady(_resolvedDisplayIndices());
                 return;
               }
-              setState(() {
-                _pageStates.removeWhere((int key, _) => !indices.contains(key));
-                _pageStates[pageIndex] = const _PageTranslationState(
-                  isLoading: true,
-                );
-              });
               if (immediate) {
-                _startStreamingForPage(
-                  generation: generation,
+                _triggerPageRequest(
                   pageIndex: pageIndex,
                   imageUrl: imageUrl,
+                  prefs: prefs,
                   forceRefresh: false,
                 );
               } else {
                 _debounceTimers[pageIndex] = Timer(_pageChangeDebounce, () {
                   if (!mounted || generation != _requestGeneration) return;
-                  _startStreamingForPage(
-                    generation: generation,
+                  _debounceTimers.remove(pageIndex);
+                  _triggerPageRequest(
                     pageIndex: pageIndex,
                     imageUrl: imageUrl,
+                    prefs: prefs,
                     forceRefresh: false,
                   );
                 });
+                setState(() {});
               }
             }),
       );
     }
+
+    if (!fromInitState && mounted) {
+      setState(() {});
+    }
+    if (allReadySync) {
+      _prefetchNextPages();
+    }
   }
 
-  void _startStreamingForPage({
-    required int generation,
+  void _triggerPageRequest({
     required int pageIndex,
     required String imageUrl,
+    required AiTranslationPreferences prefs,
     required bool forceRefresh,
   }) {
-    final AiTranslationPreferences prefs =
-        widget.preferencesController.aiTranslationPreferences;
     if (!prefs.enabled || !prefs.isConfigured || imageUrl.isEmpty) {
       return;
     }
-    unawaited(_streamSubscriptions.remove(pageIndex)?.cancel());
-    if (mounted) {
-      setState(() {
-        _pageStates[pageIndex] = _PageTranslationState(
-          isLoading: true,
-          translatedText: forceRefresh
-              ? null
-              : _pageStates[pageIndex]?.translatedText,
-        );
-      });
-    }
-
-    final Stream<String> stream = MangaTranslationService.instance
-        .translatePageStream(
+    MangaTranslationService.instance
+        .requestPageTranslation(
           comicPathKey: _comicPathKey,
+          comicTitle: widget.page.comicTitle,
           chapterPathKey: _chapterPathKey,
+          chapterTitle: widget.page.chapterTitle,
           pageIndex: pageIndex,
           imageUrl: imageUrl,
           preferences: prefs,
           referer: widget.page.uri,
           forceRefresh: forceRefresh,
-        );
-    _streamSubscriptions[pageIndex] = stream.listen(
-      (String partialText) {
-        if (!mounted || generation != _requestGeneration) return;
-        setState(() {
-          _pageStates[pageIndex] = _PageTranslationState(
-            isLoading: true,
-            translatedText: partialText,
-          );
-        });
-      },
-      onError: (Object error) {
-        if (!mounted || generation != _requestGeneration) return;
-        setState(() {
-          _pageStates[pageIndex] = _PageTranslationState(
-            isLoading: false,
-            errorMessage: error.toString(),
-          );
-        });
-      },
-      onDone: () {
-        if (!mounted || generation != _requestGeneration) return;
-        final _PageTranslationState current =
-            _pageStates[pageIndex] ?? const _PageTranslationState();
-        setState(() {
-          _pageStates[pageIndex] = current.copyWith(isLoading: false);
-        });
-        if (current.errorMessage == null) {
-          _checkPrefetchReady(_resolvedDisplayIndices());
-        }
-      },
-      cancelOnError: true,
-    );
+        )
+        .ignore();
   }
 
   void _checkPrefetchReady(List<int> displayedIndices) {
+    if (displayedIndices.isEmpty) return;
     final bool allDone = displayedIndices.every((int i) {
-      final _PageTranslationState? s = _pageStates[i];
-      return s != null && !s.isLoading && s.errorMessage == null;
+      if (_imageUrlFor(i).isEmpty) return true;
+      final MangaPageLiveState? s = _watchedPageStates[i]?.value;
+      return s != null && s.status == MangaPageLiveStatus.completed;
     });
     if (allDone) {
       _prefetchNextPages();
@@ -687,6 +654,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
 
   void _hideHeaderFromPointer() {
     if (!_headerVisible) return;
+    _pointerStartedAtTop = false;
     setState(() {
       _headerVisible = false;
       _appearanceOpen = false;
@@ -714,6 +682,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     if (_headerVisible) return;
     _wheelCooldownTimer?.cancel();
     _wheelHideCooldownUntil = null;
+    _wheelTopCooldownUntil = null;
     setState(() {
       _headerVisible = true;
     });
@@ -722,11 +691,23 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   void _handleBodyPointerDown(PointerDownEvent event) {
     _activePointerId = event.pointer;
     _pointerDragAccumDy = 0;
+    _horizontalSwipeActive = false;
+    _blockScrollDownUntilPointerUp = false;
+    _pointerStartedAtTop = _isBodyAtTop;
   }
 
   void _handleBodyPointerMove(PointerMoveEvent event) {
     if (_activePointerId != event.pointer) return;
+    if (_horizontalSwipeActive) return;
+    final double dx = event.delta.dx;
     final double dy = event.delta.dy;
+    if (dx.abs() > dy.abs() * 1.2) {
+      _pointerDragAccumDy = 0;
+      return;
+    }
+    if (!_isBodyAtTop) {
+      _pointerStartedAtTop = false;
+    }
     if (dy == 0) return;
     if (_pointerDragAccumDy != 0 && dy.sign != _pointerDragAccumDy.sign) {
       _pointerDragAccumDy = 0;
@@ -738,37 +719,122 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       _hideHeaderFromPointer();
       return;
     }
-    // dy > 0 表示手指下滑（向上翻）：重新显示头部。
-    if (!_headerVisible && _pointerDragAccumDy >= 20) {
+    // dy > 0 表示手指下滑（向上翻）：必须按下时已在顶部且当前仍在顶部，才弹回头部；
+    // 若从下方一路滚到顶，先停在顶部卡一下，下次继续上拉才显示头部。
+    if (!_headerVisible &&
+        _pointerStartedAtTop &&
+        _isBodyAtTop &&
+        _pointerDragAccumDy >= 20) {
       _pointerDragAccumDy = 0;
       _showHeader();
     }
   }
 
-  void _handleBodyPointerUpOrCancel() {
+  void _handleBodyPointerUpOrCancel({bool immediate = false}) {
     _activePointerId = null;
     _pointerDragAccumDy = 0;
-    if (_blockScrollDownUntilPointerUp) {
-      setState(() {
-        _blockScrollDownUntilPointerUp = false;
-      });
+    _pointerStartedAtTop = false;
+    if (immediate) {
+      _horizontalSwipeActive = false;
+      if (_horizontalDragOffset != 0) {
+        if (mounted) {
+          setState(() => _horizontalDragOffset = 0);
+        } else {
+          _horizontalDragOffset = 0;
+        }
+      }
+    }
+    if (!_blockScrollDownUntilPointerUp) return;
+    if (immediate) {
+      _blockScrollDownUntilPointerUp = false;
+      return;
+    }
+    // 延迟到当前 PointerUp 事件派发完毕后的微任务再解锁：
+    // 确保同步触发的 goBallistic/createBallisticSimulation 仍看到锁定状态并掐断惯性。
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      _blockScrollDownUntilPointerUp = false;
+    });
+  }
+
+  void _handleBodyHorizontalDragStart(DragStartDetails details) {
+    _horizontalSwipeActive = true;
+    _pointerDragAccumDy = 0;
+    if (_horizontalDragOffset != 0) {
+      setState(() => _horizontalDragOffset = 0);
+    }
+  }
+
+  void _handleBodyHorizontalDragUpdate(
+    DragUpdateDetails details, {
+    required bool canStepPrev,
+    required bool canStepNext,
+  }) {
+    final double rawNext = _horizontalDragOffset + details.delta.dx;
+    final bool blockedEdge =
+        (rawNext > 0 && !canStepPrev) || (rawNext < 0 && !canStepNext);
+    final double next = blockedEdge
+        ? (_horizontalDragOffset + details.delta.dx * 0.28).clamp(-28.0, 28.0)
+        : rawNext.clamp(-120.0, 120.0);
+    if (next != _horizontalDragOffset) {
+      setState(() => _horizontalDragOffset = next);
+    }
+  }
+
+  void _handleBodyHorizontalDragEnd(
+    DragEndDetails details, {
+    required bool canStepPrev,
+    required bool canStepNext,
+  }) {
+    final double offset = _horizontalDragOffset;
+    final double velocity = details.primaryVelocity ?? 0;
+    _horizontalSwipeActive = false;
+    if (_horizontalDragOffset != 0) {
+      setState(() => _horizontalDragOffset = 0);
+    }
+    if ((offset <= -44 || velocity <= -280) && canStepNext) {
+      _stepManualPage(1);
+    } else if ((offset >= 44 || velocity >= 280) && canStepPrev) {
+      _stepManualPage(-1);
+    }
+  }
+
+  void _handleBodyHorizontalDragCancel() {
+    _horizontalSwipeActive = false;
+    if (_horizontalDragOffset != 0 && mounted) {
+      setState(() => _horizontalDragOffset = 0);
+    } else {
+      _horizontalDragOffset = 0;
     }
   }
 
   void _handleBodyPointerSignal(PointerSignalEvent event) {
     if (event is! PointerScrollEvent) return;
     final double dy = event.scrollDelta.dy;
-    if (dy > 0 && _headerVisible) {
-      _hideHeaderFromWheel();
-    } else if (dy < 0 && !_headerVisible) {
-      _showHeader();
+    if (dy > 0 && _shouldBlockScrollDown) {
+      // 在 Scrollable 处理前抢占滚轮事件：先藏头部/处于冷却期内不滚动正文。
+      GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+        if (_headerVisible) {
+          _hideHeaderFromWheel();
+        }
+      });
+      return;
+    }
+    if (dy < 0 && !_headerVisible) {
+      if (!_isBodyAtTop) {
+        // 还没滚到顶：正常往上滚，并开启触顶短暂冷却，防止滚到顶瞬间直接弹头。
+        _wheelTopCooldownUntil = DateTime.now().add(_wheelHideCooldown);
+        return;
+      }
+      if (!_inWheelTopCooldown) {
+        _showHeader();
+      }
     }
   }
 
   void _updateAppearancePrefs({
     double? fontSize,
     double? opacity,
-    double? maxHeightRatio,
     AiTranslationDockPosition? dockPosition,
   }) {
     unawaited(
@@ -776,7 +842,6 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         (AiTranslationPreferences current) => current.copyWith(
           overlayFontSize: fontSize,
           overlayOpacity: opacity,
-          overlayMaxHeightRatio: maxHeightRatio,
           dockPosition: dockPosition,
         ),
       ),
@@ -797,15 +862,11 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     final bool isWide = screenSize.width >= 760;
     final int totalPages = widget.page.imageUrls.length;
     final List<int> displayIndices = _resolvedDisplayIndices();
-    final bool anyLoading = displayIndices.any(
-      (int i) => _pageStates[i]?.isLoading ?? false,
-    );
+    final bool anyLoading = displayIndices.any(_isPageBusy);
     final String pageBadgeLabel = _formatPageBadge(displayIndices, totalPages);
 
     final double fontSize = _liveFontSize ?? prefs.overlayFontSize;
     final double opacity = _liveOpacity ?? prefs.overlayOpacity;
-    final double maxHeightRatio =
-        _liveMaxHeightRatio ?? prefs.overlayMaxHeightRatio;
 
     Widget wrapSuppressed(Widget child) {
       return IgnorePointer(
@@ -820,74 +881,23 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     }
 
     if (_collapsed) {
-      final double minTop = viewPadding.top + 44;
-      final double maxTop = math.max(
-        minTop,
-        screenSize.height - viewPadding.bottom - 52,
-      );
-      final double defaultTop = isWide
-          ? viewPadding.top + 52
-          : (prefs.dockPosition == AiTranslationDockPosition.top
-                ? viewPadding.top + 52
-                : screenSize.height - viewPadding.bottom - 92);
-      final double currentTop = (_pillTop ?? defaultTop).clamp(minTop, maxTop);
-      const double approxPillWidth = 98;
-      final double maxLeft = math.max(
-        12.0,
-        screenSize.width - approxPillWidth - 12.0,
-      );
-      final double restedLeft = _pillOnRight ? maxLeft : 12.0;
-      final double currentLeft = (_pillDraggingLeft ?? restedLeft).clamp(
-        12.0,
-        maxLeft,
-      );
-      return Positioned(
-        top: currentTop,
-        left: _pillDraggingLeft != null
-            ? currentLeft
-            : (_pillOnRight ? null : 12),
-        right: _pillDraggingLeft != null ? null : (_pillOnRight ? 12 : null),
-        child: wrapSuppressed(
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onPanStart: (_) {
-              _pillDraggingLeft = restedLeft;
-            },
-            onPanUpdate: (DragUpdateDetails details) {
-              setState(() {
-                _pillTop = (currentTop + details.delta.dy).clamp(
-                  minTop,
-                  maxTop,
-                );
-                _pillDraggingLeft =
-                    ((_pillDraggingLeft ?? restedLeft) + details.delta.dx)
-                        .clamp(12.0, maxLeft);
-              });
-            },
-            onPanEnd: (DragEndDetails details) {
-              final double vx = details.velocity.pixelsPerSecond.dx;
-              final double finalLeft = _pillDraggingLeft ?? restedLeft;
-              final bool snapRight = vx.abs() > 220
-                  ? vx > 0
-                  : (finalLeft + approxPillWidth * 0.5) >= screenSize.width * 0.5;
-              setState(() {
-                _pillOnRight = snapRight;
-                _pillDraggingLeft = null;
-              });
-            },
-            onPanCancel: () {
-              if (_pillDraggingLeft != null) {
-                setState(() => _pillDraggingLeft = null);
-              }
-            },
-            child: _buildCollapsedPill(
-              colorScheme: colorScheme,
-              opacity: opacity,
-              isLoading: anyLoading,
-              label: totalPages > 0 ? '译文 $pageBadgeLabel' : '译文',
-            ),
-          ),
-        ),
+      return _DraggableTranslationBubble(
+        screenSize: screenSize,
+        viewPadding: viewPadding,
+        isWide: isWide,
+        dockTop: prefs.dockPosition == AiTranslationDockPosition.top,
+        initialOnRight: _pillOnRight,
+        initialTop: _pillTop,
+        suppressed: widget.suppressed,
+        colorScheme: colorScheme,
+        opacity: opacity,
+        isLoading: anyLoading,
+        label: totalPages > 0 ? '译文 $pageBadgeLabel' : '译文',
+        onTap: () => setState(() => _collapsed = false),
+        onPositionSettled: (bool onRight, double top) {
+          _pillOnRight = onRight;
+          _pillTop = top;
+        },
       );
     }
 
@@ -906,9 +916,13 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     );
 
     if (isWide) {
-      final double maxHeight = (screenSize.height - viewPadding.top - 72).clamp(
+      final double availableHeight = math.max(
         220.0,
-        520.0,
+        screenSize.height - viewPadding.top - 72.0,
+      );
+      final double desktopHeight = (screenSize.height * 0.42).clamp(
+        260.0,
+        math.max(260.0, math.min(400.0, availableHeight)),
       );
       final double maxLeft = math.max(
         12.0,
@@ -928,31 +942,20 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         left: offset.dx,
         top: offset.dy,
         width: _desktopCardWidth,
-        child: wrapSuppressed(
-          ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            child: card,
-          ),
-        ),
+        height: desktopHeight,
+        child: wrapSuppressed(card),
       );
     }
 
-    final double maxPanelHeight = (screenSize.height * maxHeightRatio).clamp(
-      140.0,
-      math.max(200.0, screenSize.height * 0.58),
-    );
+    final double panelHeight = (screenSize.height * 0.26).clamp(180.0, 240.0);
     final bool dockTop = prefs.dockPosition == AiTranslationDockPosition.top;
     return Positioned(
       left: 12,
       right: 12,
       top: dockTop ? viewPadding.top + 42 : null,
-      bottom: dockTop ? null : viewPadding.bottom + 12,
-      child: wrapSuppressed(
-        ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: maxPanelHeight),
-          child: card,
-        ),
-      ),
+      bottom: dockTop ? null : viewPadding.bottom + 14,
+      height: panelHeight,
+      child: wrapSuppressed(card),
     );
   }
 
@@ -962,117 +965,6 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       return '${indices.first + 1}/$totalPages';
     }
     return '${indices.first + 1}-${indices.last + 1}/$totalPages';
-  }
-
-  Widget _buildCollapsedPill({
-    required ColorScheme colorScheme,
-    required double opacity,
-    required bool isLoading,
-    required String label,
-  }) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () => setState(() => _collapsed = false),
-        borderRadius: BorderRadius.circular(999),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(999),
-          child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: colorScheme.surface.withValues(alpha: opacity),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: colorScheme.outlineVariant.withValues(alpha: 0.55),
-                ),
-                boxShadow: <BoxShadow>[
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.14),
-                    blurRadius: 14,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  if (isLoading)
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: colorScheme.primary,
-                      ),
-                    )
-                  else
-                    Icon(
-                      Icons.translate_rounded,
-                      size: 16,
-                      color: colorScheme.primary,
-                    ),
-                  const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: colorScheme.onSurface,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMobileResizeHandle({
-    required ColorScheme colorScheme,
-    required Size screenSize,
-    required bool dockTop,
-    required double currentMaxHeightRatio,
-  }) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: !_headerVisible ? _showHeader : null,
-      onVerticalDragUpdate: (DragUpdateDetails details) {
-        if (screenSize.height <= 0) return;
-        final double deltaRatio =
-            (dockTop ? details.delta.dy : -details.delta.dy) /
-            screenSize.height;
-        final double base = _liveMaxHeightRatio ?? currentMaxHeightRatio;
-        setState(() {
-          _liveMaxHeightRatio = (base + deltaRatio).clamp(
-            AiTranslationPreferences.minOverlayMaxHeightRatio,
-            AiTranslationPreferences.maxOverlayMaxHeightRatio,
-          );
-        });
-      },
-      onVerticalDragEnd: (_) {
-        final double? ratio = _liveMaxHeightRatio;
-        if (ratio != null) {
-          _updateAppearancePrefs(maxHeightRatio: ratio);
-        }
-      },
-      child: SizedBox(
-        height: 14,
-        child: Center(
-          child: Container(
-            width: 30,
-            height: 3.5,
-            decoration: BoxDecoration(
-              color: colorScheme.onSurface.withValues(alpha: 0.24),
-              borderRadius: BorderRadius.circular(999),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 
   Widget _buildExpandedCard({
@@ -1090,9 +982,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
   }) {
     final bool dockTop = prefs.dockPosition == AiTranslationDockPosition.top;
     final bool canStepPrev =
-        totalPages > 1 &&
-        displayIndices.isNotEmpty &&
-        displayIndices.first > 0;
+        totalPages > 1 && displayIndices.isNotEmpty && displayIndices.first > 0;
     final bool canStepNext =
         totalPages > 1 &&
         displayIndices.isNotEmpty &&
@@ -1102,32 +992,17 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         Padding(
-          padding: EdgeInsets.fromLTRB(12, isWide ? 6 : 2, 4, 6),
+          padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
           child: Row(
             children: <Widget>[
-              if (anyLoading)
-                SizedBox(
-                  width: 15,
-                  height: 15,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: colorScheme.primary,
-                  ),
-                )
-              else
-                Icon(
-                  Icons.translate_rounded,
-                  size: 16,
-                  color: colorScheme.primary,
-                ),
+              Icon(
+                Icons.translate_rounded,
+                size: 16,
+                color: colorScheme.primary,
+              ),
               const SizedBox(width: 6),
               if (totalPages > 0)
-                _buildPageStepper(
-                  colorScheme: colorScheme,
-                  label: pageBadgeLabel,
-                  canStepPrev: canStepPrev,
-                  canStepNext: canStepNext,
-                )
+                _buildPageBadge(colorScheme: colorScheme, label: pageBadgeLabel)
               else
                 Text(
                   '译文',
@@ -1165,9 +1040,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
                 padding: EdgeInsets.zero,
                 iconSize: 17,
                 style: _appearanceOpen
-                    ? IconButton.styleFrom(
-                        foregroundColor: colorScheme.primary,
-                      )
+                    ? IconButton.styleFrom(foregroundColor: colorScheme.primary)
                     : null,
                 onPressed: () =>
                     setState(() => _appearanceOpen = !_appearanceOpen),
@@ -1194,10 +1067,13 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
                 ),
                 padding: EdgeInsets.zero,
                 iconSize: 18,
-                onPressed: () => setState(() {
-                  _collapsed = true;
-                  _appearanceOpen = false;
-                }),
+                onPressed: () {
+                  _handleBodyPointerUpOrCancel(immediate: true);
+                  setState(() {
+                    _collapsed = true;
+                    _appearanceOpen = false;
+                  });
+                },
                 icon: Icon(
                   isWide
                       ? Icons.chevron_right_rounded
@@ -1235,6 +1111,17 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     if (isWide) {
       headerContent = GestureDetector(
         behavior: HitTestBehavior.translucent,
+        dragStartBehavior: DragStartBehavior.down,
+        onPanDown: (DragDownDetails details) {
+          final EdgeInsets vp = MediaQuery.viewPaddingOf(context);
+          _desktopDragStartOffset =
+              _desktopOffset ??
+              Offset(
+                math.max(12.0, screenSize.width - _desktopCardWidth - 16.0),
+                vp.top + 48.0,
+              );
+          _desktopDragStartPointer = details.globalPosition;
+        },
         onPanUpdate: (DragUpdateDetails details) {
           final EdgeInsets vp = MediaQuery.viewPaddingOf(context);
           final double maxLeft = math.max(
@@ -1243,18 +1130,30 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
           );
           final double minTop = vp.top + 12.0;
           final double maxTop = math.max(minTop, screenSize.height - 120.0);
-          final Offset base =
+          final Offset startOffset =
+              _desktopDragStartOffset ??
               _desktopOffset ??
               Offset(
                 math.max(12.0, screenSize.width - _desktopCardWidth - 16.0),
                 vp.top + 48.0,
               );
+          final Offset startPointer =
+              _desktopDragStartPointer ?? details.globalPosition;
+          final Offset delta = details.globalPosition - startPointer;
           setState(() {
             _desktopOffset = Offset(
-              (base.dx + details.delta.dx).clamp(12.0, maxLeft),
-              (base.dy + details.delta.dy).clamp(minTop, maxTop),
+              (startOffset.dx + delta.dx).clamp(12.0, maxLeft),
+              (startOffset.dy + delta.dy).clamp(minTop, maxTop),
             );
           });
+        },
+        onPanEnd: (_) {
+          _desktopDragStartOffset = null;
+          _desktopDragStartPointer = null;
+        },
+        onPanCancel: () {
+          _desktopDragStartOffset = null;
+          _desktopDragStartPointer = null;
         },
         child: MouseRegion(
           cursor: SystemMouseCursors.grab,
@@ -1269,46 +1168,76 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       onPointerMove: _handleBodyPointerMove,
       onPointerUp: (_) => _handleBodyPointerUpOrCancel(),
       onPointerCancel: (_) => _handleBodyPointerUpOrCancel(),
-      onPointerSignal: _handleBodyPointerSignal,
-      child: Stack(
-        children: <Widget>[
-          SingleChildScrollView(
-            controller: _bodyScrollController,
-            physics: _HeaderGatedScrollPhysics(
-              blockScrollDown: _shouldBlockScrollDown,
-              parent: const AlwaysScrollableScrollPhysics(
-                parent: BouncingScrollPhysics(),
-              ),
-            ),
-            padding: EdgeInsets.fromLTRB(
-              14,
-              _headerVisible ? 10 : (isWide ? 11 : 6),
-              14,
-              isWide ? 12 : (dockTop ? 6 : 12),
-            ),
-            child: _buildBody(
-              context: context,
-              colorScheme: colorScheme,
-              displayIndices: displayIndices,
-              fontSize: fontSize,
-            ),
-          ),
-          if (!_headerVisible && anyLoading)
-            Positioned(
-              top: 6,
-              right: 10,
-              child: IgnorePointer(
-                child: SizedBox(
-                  width: 11,
-                  height: 11,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: colorScheme.primary.withValues(alpha: 0.8),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragStart: totalPages > 1
+            ? _handleBodyHorizontalDragStart
+            : null,
+        onHorizontalDragUpdate: totalPages > 1
+            ? (DragUpdateDetails details) => _handleBodyHorizontalDragUpdate(
+                details,
+                canStepPrev: canStepPrev,
+                canStepNext: canStepNext,
+              )
+            : null,
+        onHorizontalDragEnd: totalPages > 1
+            ? (DragEndDetails details) => _handleBodyHorizontalDragEnd(
+                details,
+                canStepPrev: canStepPrev,
+                canStepNext: canStepNext,
+              )
+            : null,
+        onHorizontalDragCancel: totalPages > 1
+            ? _handleBodyHorizontalDragCancel
+            : null,
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final double minBodyHeight = constraints.hasBoundedHeight
+                ? math.max(0.0, constraints.maxHeight)
+                : 0.0;
+            return SizedBox.expand(
+              child: ScrollConfiguration(
+                behavior: ScrollConfiguration.of(
+                  context,
+                ).copyWith(overscroll: false),
+                child: SingleChildScrollView(
+                  controller: _bodyScrollController,
+                  physics: _HeaderGatedScrollPhysics(
+                    shouldBlockScrollDown: () => _shouldBlockScrollDown,
+                  ),
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerSignal: _handleBodyPointerSignal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: minBodyHeight),
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: Transform.translate(
+                          offset: Offset(_horizontalDragOffset * 0.32, 0),
+                          child: Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              14,
+                              _headerVisible ? 10 : 12,
+                              14,
+                              14,
+                            ),
+                            child: _buildBody(
+                              context: context,
+                              colorScheme: colorScheme,
+                              displayIndices: displayIndices,
+                              fontSize: fontSize,
+                              targetLanguage: prefs.targetLanguage,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+            );
+          },
+        ),
       ),
     );
 
@@ -1335,16 +1264,8 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
               ],
             ),
             child: Column(
-              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                if (!isWide && !dockTop)
-                  _buildMobileResizeHandle(
-                    colorScheme: colorScheme,
-                    screenSize: screenSize,
-                    dockTop: false,
-                    currentMaxHeightRatio: prefs.overlayMaxHeightRatio,
-                  ),
                 ClipRect(
                   child: AnimatedSize(
                     duration: const Duration(milliseconds: 150),
@@ -1359,14 +1280,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
                     ),
                   ),
                 ),
-                Flexible(fit: FlexFit.loose, child: scrollableBody),
-                if (!isWide && dockTop)
-                  _buildMobileResizeHandle(
-                    colorScheme: colorScheme,
-                    screenSize: screenSize,
-                    dockTop: true,
-                    currentMaxHeightRatio: prefs.overlayMaxHeightRatio,
-                  ),
+                Expanded(child: scrollableBody),
               ],
             ),
           ),
@@ -1375,68 +1289,31 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     );
   }
 
-  Widget _buildPageStepper({
+  Widget _buildPageBadge({
     required ColorScheme colorScheme,
     required String label,
-    required bool canStepPrev,
-    required bool canStepNext,
   }) {
     final bool isManual = _manualPageOffset != 0;
-    return Container(
-      decoration: BoxDecoration(
-        color: isManual
-            ? colorScheme.primaryContainer.withValues(alpha: 0.72)
-            : colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          InkWell(
-            onTap: canStepPrev ? () => _stepManualPage(-1) : null,
-            borderRadius: BorderRadius.circular(999),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-              child: Icon(
-                Icons.chevron_left_rounded,
-                size: 16,
-                color: colorScheme.onSurface.withValues(
-                  alpha: canStepPrev ? 0.76 : 0.25,
-                ),
-              ),
-            ),
+    return GestureDetector(
+      onTap: isManual ? _resetManualPageOffset : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: isManual
+              ? colorScheme.primaryContainer.withValues(alpha: 0.72)
+              : colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+            color: isManual
+                ? colorScheme.onPrimaryContainer
+                : colorScheme.onSurface.withValues(alpha: 0.78),
           ),
-          GestureDetector(
-            onTap: isManual ? _resetManualPageOffset : null,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  color: isManual
-                      ? colorScheme.onPrimaryContainer
-                      : colorScheme.onSurface.withValues(alpha: 0.78),
-                ),
-              ),
-            ),
-          ),
-          InkWell(
-            onTap: canStepNext ? () => _stepManualPage(1) : null,
-            borderRadius: BorderRadius.circular(999),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
-              child: Icon(
-                Icons.chevron_right_rounded,
-                size: 16,
-                color: colorScheme.onSurface.withValues(
-                  alpha: canStepNext ? 0.76 : 0.25,
-                ),
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -1454,106 +1331,118 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       color: colorScheme.onSurface.withValues(alpha: 0.72),
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              SizedBox(width: 36, child: Text('字号', style: labelStyle)),
-              Expanded(
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 2.5,
-                    thumbShape: const RoundSliderThumbShape(
-                      enabledThumbRadius: 6,
-                    ),
-                    overlayShape: const RoundSliderOverlayShape(
-                      overlayRadius: 12,
-                    ),
-                  ),
-                  child: Slider(
-                    value: fontSize,
-                    min: AiTranslationPreferences.minOverlayFontSize,
-                    max: AiTranslationPreferences.maxOverlayFontSize,
-                    divisions: 15,
-                    onChanged: (double v) => setState(() => _liveFontSize = v),
-                    onChangeEnd: (double v) {
-                      _liveFontSize = null;
-                      _updateAppearancePrefs(fontSize: v);
-                    },
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 30,
-                child: Text(
-                  fontSize.toStringAsFixed(0),
-                  textAlign: TextAlign.right,
-                  style: labelStyle,
-                ),
-              ),
-            ],
-          ),
-          Row(
-            children: <Widget>[
-              SizedBox(width: 36, child: Text('透明', style: labelStyle)),
-              Expanded(
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 2.5,
-                    thumbShape: const RoundSliderThumbShape(
-                      enabledThumbRadius: 6,
-                    ),
-                    overlayShape: const RoundSliderOverlayShape(
-                      overlayRadius: 12,
-                    ),
-                  ),
-                  child: Slider(
-                    value: opacity,
-                    min: AiTranslationPreferences.minOverlayOpacity,
-                    max: AiTranslationPreferences.maxOverlayOpacity,
-                    onChanged: (double v) => setState(() => _liveOpacity = v),
-                    onChangeEnd: (double v) {
-                      _liveOpacity = null;
-                      _updateAppearancePrefs(opacity: v);
-                    },
-                  ),
-                ),
-              ),
-              SizedBox(
-                width: 30,
-                child: Text(
-                  '${(opacity * 100).round()}%',
-                  textAlign: TextAlign.right,
-                  style: labelStyle,
-                ),
-              ),
-            ],
-          ),
-          if (!isWide)
-            Row(
+          SizedBox(
+            height: 30,
+            child: Row(
               children: <Widget>[
-                SizedBox(width: 36, child: Text('位置', style: labelStyle)),
-                const SizedBox(width: 6),
-                ChoiceChip(
-                  label: const Text('底部', style: TextStyle(fontSize: 11.5)),
-                  visualDensity: VisualDensity.compact,
-                  selected: dockPosition == AiTranslationDockPosition.bottom,
-                  onSelected: (_) => _updateAppearancePrefs(
-                    dockPosition: AiTranslationDockPosition.bottom,
+                SizedBox(width: 36, child: Text('字号', style: labelStyle)),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 12,
+                      ),
+                    ),
+                    child: Slider(
+                      value: fontSize,
+                      min: AiTranslationPreferences.minOverlayFontSize,
+                      max: AiTranslationPreferences.maxOverlayFontSize,
+                      divisions: 15,
+                      onChanged: (double v) =>
+                          setState(() => _liveFontSize = v),
+                      onChangeEnd: (double v) {
+                        _liveFontSize = null;
+                        _updateAppearancePrefs(fontSize: v);
+                      },
+                    ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: const Text('顶部', style: TextStyle(fontSize: 11.5)),
-                  visualDensity: VisualDensity.compact,
-                  selected: dockPosition == AiTranslationDockPosition.top,
-                  onSelected: (_) => _updateAppearancePrefs(
-                    dockPosition: AiTranslationDockPosition.top,
+                SizedBox(
+                  width: 30,
+                  child: Text(
+                    fontSize.toStringAsFixed(0),
+                    textAlign: TextAlign.right,
+                    style: labelStyle,
                   ),
                 ),
               ],
+            ),
+          ),
+          SizedBox(
+            height: 30,
+            child: Row(
+              children: <Widget>[
+                SizedBox(width: 36, child: Text('透明', style: labelStyle)),
+                Expanded(
+                  child: SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2.5,
+                      thumbShape: const RoundSliderThumbShape(
+                        enabledThumbRadius: 6,
+                      ),
+                      overlayShape: const RoundSliderOverlayShape(
+                        overlayRadius: 12,
+                      ),
+                    ),
+                    child: Slider(
+                      value: opacity,
+                      min: AiTranslationPreferences.minOverlayOpacity,
+                      max: AiTranslationPreferences.maxOverlayOpacity,
+                      onChanged: (double v) => setState(() => _liveOpacity = v),
+                      onChangeEnd: (double v) {
+                        _liveOpacity = null;
+                        _updateAppearancePrefs(opacity: v);
+                      },
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 30,
+                  child: Text(
+                    '${(opacity * 100).round()}%',
+                    textAlign: TextAlign.right,
+                    style: labelStyle,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (!isWide)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Row(
+                children: <Widget>[
+                  SizedBox(width: 36, child: Text('位置', style: labelStyle)),
+                  const SizedBox(width: 6),
+                  ChoiceChip(
+                    label: const Text('底部', style: TextStyle(fontSize: 11.5)),
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    selected: dockPosition == AiTranslationDockPosition.bottom,
+                    onSelected: (_) => _updateAppearancePrefs(
+                      dockPosition: AiTranslationDockPosition.bottom,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: const Text('顶部', style: TextStyle(fontSize: 11.5)),
+                    visualDensity: VisualDensity.compact,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    selected: dockPosition == AiTranslationDockPosition.top,
+                    onSelected: (_) => _updateAppearancePrefs(
+                      dockPosition: AiTranslationDockPosition.top,
+                    ),
+                  ),
+                ],
+              ),
             ),
         ],
       ),
@@ -1565,6 +1454,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     required ColorScheme colorScheme,
     required List<int> displayIndices,
     required double fontSize,
+    required String targetLanguage,
   }) {
     if (displayIndices.isEmpty) {
       return Text(
@@ -1581,6 +1471,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
         colorScheme: colorScheme,
         pageIndex: displayIndices.first,
         fontSize: fontSize,
+        targetLanguage: targetLanguage,
       );
     }
 
@@ -1612,6 +1503,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
             colorScheme: colorScheme,
             pageIndex: displayIndices[i],
             fontSize: fontSize,
+            targetLanguage: targetLanguage,
           ),
         ],
       ],
@@ -1622,12 +1514,20 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     required ColorScheme colorScheme,
     required int pageIndex,
     required double fontSize,
+    required String targetLanguage,
   }) {
-    final _PageTranslationState state =
-        _pageStates[pageIndex] ?? const _PageTranslationState(isLoading: true);
+    final MangaPageLiveState state =
+        _watchedPageStates[pageIndex]?.value ?? const MangaPageLiveState();
+    if (state.status == MangaPageLiveStatus.idle &&
+        _probingSqlitePages.contains(pageIndex)) {
+      // 本地 SQLite 缓存毫秒级查询窗口内不闪出加载转圈，命中缓存时无缝直出。
+      return const SizedBox.shrink();
+    }
+    final bool isBusy = _isPageBusy(pageIndex);
     final String rawText = (state.translatedText ?? '').trim();
 
-    if (state.errorMessage != null) {
+    if (state.status == MangaPageLiveStatus.error &&
+        state.errorMessage != null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
@@ -1666,11 +1566,11 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
 
     final MangaTranslationDocument? doc = rawText.isEmpty
         ? null
-        : (state.isLoading
+        : (isBusy
               ? MangaTranslationDocument.parseStreaming(rawText)
               : MangaTranslationDocument.parseFinal(rawText));
 
-    if (state.isLoading && (doc == null || doc.items.isEmpty)) {
+    if (isBusy && (doc == null || doc.items.isEmpty)) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Row(
@@ -1734,6 +1634,7 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
                   : null,
               colorScheme: colorScheme,
               fontSize: fontSize,
+              targetLanguage: targetLanguage,
             ),
           ],
         ],
@@ -1746,9 +1647,15 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
     required int? dialogueIndex,
     required ColorScheme colorScheme,
     required double fontSize,
+    required String targetLanguage,
   }) {
     final bool isSfx = item.type == MangaTranslationItemType.sfx;
     final bool isNarration = item.type == MangaTranslationItemType.narration;
+    final String displayText =
+        MangaTranslationService.convertTextForTargetLanguage(
+          item.text,
+          targetLanguage: targetLanguage,
+        );
 
     final String badgeText = switch (item.type) {
       MangaTranslationItemType.dialogue => '${dialogueIndex ?? 1}',
@@ -1756,12 +1663,12 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
       MangaTranslationItemType.sfx => '音效',
     };
     final Color badgeBg = switch (item.type) {
-      MangaTranslationItemType.dialogue => colorScheme.primaryContainer
-          .withValues(alpha: 0.72),
-      MangaTranslationItemType.narration => colorScheme.secondaryContainer
-          .withValues(alpha: 0.78),
-      MangaTranslationItemType.sfx => colorScheme.surfaceContainerHighest
-          .withValues(alpha: 0.72),
+      MangaTranslationItemType.dialogue =>
+        colorScheme.primaryContainer.withValues(alpha: 0.72),
+      MangaTranslationItemType.narration =>
+        colorScheme.secondaryContainer.withValues(alpha: 0.78),
+      MangaTranslationItemType.sfx =>
+        colorScheme.surfaceContainerHighest.withValues(alpha: 0.72),
     };
     final Color badgeFg = switch (item.type) {
       MangaTranslationItemType.dialogue => colorScheme.onPrimaryContainer,
@@ -1800,8 +1707,398 @@ class _ReaderTranslationOverlayState extends State<ReaderTranslationOverlay> {
           ),
         ),
         const SizedBox(width: 7),
-        Expanded(child: Text(item.text, style: textStyle)),
+        Expanded(child: Text(displayText, style: textStyle)),
       ],
+    );
+  }
+}
+
+/// 低阈值拖拽识别器：把 Flutter 默认的 36dp PanSlop 降到 6dp，
+/// 同时保留轻点展开手势，让悬浮气泡一拖即动、1:1 跟手。
+class _LowSlopPanGestureRecognizer extends PanGestureRecognizer {
+  _LowSlopPanGestureRecognizer({super.debugOwner});
+
+  static const double _panThreshold = 6.0;
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) {
+    return globalDistanceMoved.abs() > _panThreshold;
+  }
+}
+
+class _DraggableTranslationBubble extends StatefulWidget {
+  const _DraggableTranslationBubble({
+    required this.screenSize,
+    required this.viewPadding,
+    required this.isWide,
+    required this.dockTop,
+    required this.initialOnRight,
+    required this.initialTop,
+    required this.suppressed,
+    required this.colorScheme,
+    required this.opacity,
+    required this.isLoading,
+    required this.label,
+    required this.onTap,
+    required this.onPositionSettled,
+  });
+
+  final Size screenSize;
+  final EdgeInsets viewPadding;
+  final bool isWide;
+  final bool dockTop;
+  final bool initialOnRight;
+  final double? initialTop;
+  final bool suppressed;
+  final ColorScheme colorScheme;
+  final double opacity;
+  final bool isLoading;
+  final String label;
+  final VoidCallback onTap;
+  final void Function(bool onRight, double top) onPositionSettled;
+
+  @override
+  State<_DraggableTranslationBubble> createState() =>
+      _DraggableTranslationBubbleState();
+}
+
+class _DraggableTranslationBubbleState
+    extends State<_DraggableTranslationBubble>
+    with SingleTickerProviderStateMixin {
+  static const double _edgeMargin = 12.0;
+
+  final GlobalKey _pillKey = GlobalKey();
+  final ValueNotifier<Offset?> _positionNotifier = ValueNotifier<Offset?>(null);
+  final ValueNotifier<bool> _pressedNotifier = ValueNotifier<bool>(false);
+
+  late final AnimationController _snapController;
+  late bool _onRight;
+  late double _restedTop;
+  Size _pillSize = const Size(98, 36);
+
+  Offset _dragStartPillPos = Offset.zero;
+  Offset _dragStartPointerGlobal = Offset.zero;
+  VelocityTracker? _globalVelocityTracker;
+  Offset _snapFrom = Offset.zero;
+  Offset _snapTo = Offset.zero;
+
+  double get _minTop => widget.viewPadding.top + 44.0;
+
+  double get _maxTop => math.max(
+    _minTop,
+    widget.screenSize.height -
+        widget.viewPadding.bottom -
+        _pillSize.height -
+        12.0,
+  );
+
+  double get _maxLeft => math.max(
+    _edgeMargin,
+    widget.screenSize.width - _pillSize.width - _edgeMargin,
+  );
+
+  double get _defaultTop => widget.isWide
+      ? widget.viewPadding.top + 52.0
+      : (widget.dockTop
+            ? widget.viewPadding.top + 52.0
+            : widget.screenSize.height - widget.viewPadding.bottom - 92.0);
+
+  double get _clampedRestedTop => _restedTop.clamp(_minTop, _maxTop);
+
+  @override
+  void initState() {
+    super.initState();
+    _onRight = widget.initialOnRight;
+    _restedTop = (widget.initialTop ?? _defaultTop).clamp(_minTop, _maxTop);
+    _snapController =
+        AnimationController(
+            vsync: this,
+            duration: const Duration(milliseconds: 220),
+          )
+          ..addListener(_handleSnapTick)
+          ..addStatusListener(_handleSnapStatus);
+    _scheduleSizeMeasure();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DraggableTranslationBubble oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _restedTop = _restedTop.clamp(_minTop, _maxTop);
+    if (oldWidget.label != widget.label ||
+        oldWidget.isLoading != widget.isLoading) {
+      _scheduleSizeMeasure();
+    }
+    if (widget.suppressed && !oldWidget.suppressed) {
+      _pressedNotifier.value = false;
+      final Offset? activePos = _positionNotifier.value;
+      if (activePos != null && !_snapController.isAnimating) {
+        _animateSnapFrom(activePos);
+      }
+    }
+    if (oldWidget.screenSize != widget.screenSize &&
+        _positionNotifier.value != null &&
+        !_snapController.isAnimating) {
+      _positionNotifier.value = _clampOffset(_positionNotifier.value!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _snapController.dispose();
+    _positionNotifier.dispose();
+    _pressedNotifier.dispose();
+    super.dispose();
+  }
+
+  void _scheduleSizeMeasure() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _measurePillSize();
+    });
+  }
+
+  void _measurePillSize() {
+    final RenderObject? ro = _pillKey.currentContext?.findRenderObject();
+    if (ro is RenderBox &&
+        ro.hasSize &&
+        ro.size.width > 0 &&
+        ro.size.height > 0) {
+      _pillSize = ro.size;
+    }
+  }
+
+  Offset _computeRestedOffset() {
+    final double left = _onRight ? _maxLeft : _edgeMargin;
+    return Offset(left, _clampedRestedTop);
+  }
+
+  Offset _clampOffset(Offset raw) {
+    return Offset(
+      raw.dx.clamp(_edgeMargin, _maxLeft),
+      raw.dy.clamp(_minTop, _maxTop),
+    );
+  }
+
+  void _handleSnapTick() {
+    final double t = Curves.easeOutCubic.transform(_snapController.value);
+    _positionNotifier.value = Offset.lerp(_snapFrom, _snapTo, t);
+  }
+
+  void _handleSnapStatus(AnimationStatus status) {
+    if (status == AnimationStatus.completed) {
+      _positionNotifier.value = null;
+      widget.onPositionSettled(_onRight, _restedTop);
+    }
+  }
+
+  void _animateSnapFrom(Offset current, {Offset velocity = Offset.zero}) {
+    _measurePillSize();
+    final double vx = velocity.dx;
+    final double vy = velocity.dy;
+    final bool snapRight = vx.abs() > 260
+        ? vx > 0
+        : (current.dx + _pillSize.width * 0.5) >= widget.screenSize.width * 0.5;
+    final double targetLeft = snapRight ? _maxLeft : _edgeMargin;
+    final double targetTop = (current.dy + (vy * 0.08).clamp(-64.0, 64.0))
+        .clamp(_minTop, _maxTop);
+    final Offset target = Offset(targetLeft, targetTop);
+    _onRight = snapRight;
+    _restedTop = targetTop;
+
+    if ((current - target).distance < 0.5) {
+      _snapController.stop();
+      _positionNotifier.value = null;
+      widget.onPositionSettled(_onRight, _restedTop);
+      return;
+    }
+
+    _snapFrom = current;
+    _snapTo = target;
+    _snapController.forward(from: 0);
+  }
+
+  void _handlePanDown(DragDownDetails details) {
+    _measurePillSize();
+    if (_snapController.isAnimating) {
+      _snapController.stop();
+    }
+    _dragStartPillPos = _positionNotifier.value ?? _computeRestedOffset();
+    _dragStartPointerGlobal = details.globalPosition;
+    _globalVelocityTracker = VelocityTracker.withKind(PointerDeviceKind.touch);
+    _pressedNotifier.value = true;
+  }
+
+  void _handlePanStart(DragStartDetails details) {
+    if (details.sourceTimeStamp != null) {
+      _globalVelocityTracker?.addPosition(
+        details.sourceTimeStamp!,
+        details.globalPosition,
+      );
+    }
+    final Offset delta = details.globalPosition - _dragStartPointerGlobal;
+    _positionNotifier.value = _clampOffset(_dragStartPillPos + delta);
+  }
+
+  void _handlePanUpdate(DragUpdateDetails details) {
+    if (details.sourceTimeStamp != null) {
+      _globalVelocityTracker?.addPosition(
+        details.sourceTimeStamp!,
+        details.globalPosition,
+      );
+    }
+    final Offset delta = details.globalPosition - _dragStartPointerGlobal;
+    _positionNotifier.value = _clampOffset(_dragStartPillPos + delta);
+  }
+
+  void _handlePanEnd(DragEndDetails details) {
+    _pressedNotifier.value = false;
+    final Offset velocity =
+        _globalVelocityTracker?.getVelocity().pixelsPerSecond ??
+        details.velocity.pixelsPerSecond;
+    _globalVelocityTracker = null;
+    final Offset current = _positionNotifier.value ?? _computeRestedOffset();
+    _animateSnapFrom(current, velocity: velocity);
+  }
+
+  void _handlePanCancel() {
+    _pressedNotifier.value = false;
+    _globalVelocityTracker = null;
+    final Offset? activePos = _positionNotifier.value;
+    if (activePos != null && !_snapController.isAnimating) {
+      _animateSnapFrom(activePos);
+    }
+  }
+
+  void _handleTap() {
+    _pressedNotifier.value = false;
+    if (_snapController.isAnimating) {
+      _snapController.stop();
+      _positionNotifier.value = null;
+    }
+    widget.onTap();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colorScheme = widget.colorScheme;
+    final double pillAlpha = math.max(widget.opacity, 0.88).clamp(0.82, 0.98);
+
+    final Widget pillContent = IgnorePointer(
+      ignoring: widget.suppressed,
+      child: AnimatedOpacity(
+        opacity: widget.suppressed ? 0 : 1,
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOutCubic,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          gestures: <Type, GestureRecognizerFactory>{
+            TapGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                  () => TapGestureRecognizer(debugOwner: this),
+                  (TapGestureRecognizer instance) {
+                    instance.onTap = _handleTap;
+                  },
+                ),
+            _LowSlopPanGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  _LowSlopPanGestureRecognizer
+                >(() => _LowSlopPanGestureRecognizer(debugOwner: this), (
+                  _LowSlopPanGestureRecognizer instance,
+                ) {
+                  instance
+                    ..dragStartBehavior = DragStartBehavior.down
+                    ..onDown = _handlePanDown
+                    ..onStart = _handlePanStart
+                    ..onUpdate = _handlePanUpdate
+                    ..onEnd = _handlePanEnd
+                    ..onCancel = _handlePanCancel;
+                }),
+          },
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _pressedNotifier,
+            builder: (BuildContext context, bool pressed, Widget? child) {
+              return AnimatedScale(
+                scale: pressed ? 1.04 : 1.0,
+                duration: const Duration(milliseconds: 90),
+                curve: Curves.easeOutCubic,
+                child: child,
+              );
+            },
+            child: Container(
+              key: _pillKey,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: colorScheme.surfaceContainerHigh.withValues(
+                  alpha: pillAlpha,
+                ),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: colorScheme.outlineVariant.withValues(alpha: 0.6),
+                ),
+                boxShadow: <BoxShadow>[
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.16),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  if (widget.isLoading)
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: colorScheme.primary,
+                      ),
+                    )
+                  else
+                    Icon(
+                      Icons.translate_rounded,
+                      size: 16,
+                      color: colorScheme.primary,
+                    ),
+                  const SizedBox(width: 6),
+                  Text(
+                    widget.label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: colorScheme.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return ValueListenableBuilder<Offset?>(
+      valueListenable: _positionNotifier,
+      child: pillContent,
+      builder: (BuildContext context, Offset? activePos, Widget? child) {
+        if (activePos != null) {
+          return Positioned(
+            left: activePos.dx,
+            top: activePos.dy,
+            child: child!,
+          );
+        }
+        return Positioned(
+          top: _clampedRestedTop,
+          left: _onRight ? null : _edgeMargin,
+          right: _onRight ? _edgeMargin : null,
+          child: child!,
+        );
+      },
     );
   }
 }

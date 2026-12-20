@@ -470,6 +470,8 @@ class ReaderPreferences {
 
 enum AiTranslationPrefetchMode { disabled, byPage, byChapter }
 
+enum AiTranslationThinkingMode { auto, disabled, low, high }
+
 enum AiTranslationDockPosition { bottom, top }
 
 @immutable
@@ -481,6 +483,7 @@ class AiTranslationPreferences {
     this.model = defaultModel,
     this.targetLanguage = defaultTargetLanguage,
     this.customPrompt = '',
+    this.thinkingMode = AiTranslationThinkingMode.auto,
     this.prefetchMode = AiTranslationPrefetchMode.byPage,
     this.prefetchPageCount = defaultPrefetchPageCount,
     this.prefetchChapterCount = defaultPrefetchChapterCount,
@@ -523,6 +526,11 @@ class AiTranslationPreferences {
           ? defaultTargetLanguage
           : rawTargetLanguage,
       customPrompt: (json['customPrompt'] as String?)?.trim() ?? '',
+      thinkingMode: _enumValue<AiTranslationThinkingMode>(
+        AiTranslationThinkingMode.values,
+        json['thinkingMode'],
+        AiTranslationThinkingMode.auto,
+      ),
       prefetchMode: _enumValue<AiTranslationPrefetchMode>(
         AiTranslationPrefetchMode.values,
         json['prefetchMode'],
@@ -605,6 +613,7 @@ class AiTranslationPreferences {
   final String model;
   final String targetLanguage;
   final String customPrompt;
+  final AiTranslationThinkingMode thinkingMode;
   final AiTranslationPrefetchMode prefetchMode;
   final int prefetchPageCount;
   final int prefetchChapterCount;
@@ -626,6 +635,7 @@ class AiTranslationPreferences {
     String? model,
     String? targetLanguage,
     String? customPrompt,
+    AiTranslationThinkingMode? thinkingMode,
     AiTranslationPrefetchMode? prefetchMode,
     int? prefetchPageCount,
     int? prefetchChapterCount,
@@ -642,6 +652,7 @@ class AiTranslationPreferences {
       model: model ?? this.model,
       targetLanguage: targetLanguage ?? this.targetLanguage,
       customPrompt: customPrompt ?? this.customPrompt,
+      thinkingMode: thinkingMode ?? this.thinkingMode,
       prefetchMode: prefetchMode ?? this.prefetchMode,
       prefetchPageCount: prefetchPageCount ?? this.prefetchPageCount,
       prefetchChapterCount: prefetchChapterCount ?? this.prefetchChapterCount,
@@ -671,6 +682,7 @@ class AiTranslationPreferences {
       'model': model.trim(),
       'targetLanguage': targetLanguage.trim(),
       'customPrompt': customPrompt.trim(),
+      'thinkingMode': _enumName(thinkingMode),
       'prefetchMode': _enumName(prefetchMode),
       'prefetchPageCount': prefetchPageCount,
       'prefetchConcurrency': prefetchConcurrency,
@@ -692,6 +704,7 @@ class AiTranslationPreferences {
         other.model == model &&
         other.targetLanguage == targetLanguage &&
         other.customPrompt == customPrompt &&
+        other.thinkingMode == thinkingMode &&
         other.prefetchMode == prefetchMode &&
         other.prefetchPageCount == prefetchPageCount &&
         other.prefetchChapterCount == prefetchChapterCount &&
@@ -710,6 +723,7 @@ class AiTranslationPreferences {
     model,
     targetLanguage,
     customPrompt,
+    thinkingMode,
     prefetchMode,
     prefetchPageCount,
     prefetchChapterCount,
