@@ -320,6 +320,7 @@ class ReaderScreenState extends State<ReaderScreen>
     }
 
     final bool canDoubleTapZoom =
+        preferences.doubleTapToZoom &&
         widget.page.imageUrls.isNotEmpty &&
         !_isReaderOnCommentSection(widget.page);
     if (!canDoubleTapZoom) {
@@ -1270,7 +1271,9 @@ class ReaderScreenState extends State<ReaderScreen>
           readerContent = GestureDetector(
             behavior: HitTestBehavior.opaque,
             dragStartBehavior: DragStartBehavior.down,
-            onDoubleTap: _triggerDoubleTapZoomReset,
+            onDoubleTap: _controller.preferences.doubleTapToZoom
+                ? _triggerDoubleTapZoomReset
+                : null,
             onPanUpdate: (DragUpdateDetails details) {
               if (_controller.isScaleGestureActive) return;
               _stopDoubleTapZoomAnimation();
