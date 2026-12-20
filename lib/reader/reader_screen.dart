@@ -40,7 +40,7 @@ part 'reader_screen/settings_sheet.dart';
 
 const Duration _readerExitFadeDuration = Duration(milliseconds: 220);
 const Duration _doubleTapZoomDuration = Duration(milliseconds: 220);
-const Duration _doubleTapWindow = Duration(milliseconds: 250);
+const Duration _doubleTapWindow = Duration(milliseconds: 180);
 const double _doubleTapMaxDistance = 40;
 const double _uiToggleInsetRatio = 0.075;
 const double _tapTurnSideZoneRatio = 0.33;
