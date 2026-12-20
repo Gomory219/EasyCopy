@@ -4,47 +4,61 @@ import 'dart:typed_data';
 
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:reader/config/app_config.dart';
+import 'package:reader/services/network_transport.dart';
 
 const int readerPrefetchLimit = 10;
 const int readerPriorityPrefetchLimit = 2;
 const int readerPrefetchConcurrency = 5;
 
-List<String> readerPrefetchUrlsAfter(
-  List<String> urls, {
-  required int currentIndex,
-}) {
-  if (urls.isEmpty) {
-    return const <String>[];
-  }
-  final int startIndex = (currentIndex + 1).clamp(0, urls.length);
-  final List<String> selected = <String>[];
-  final Set<String> seen = <String>{};
-  for (
-    int index = startIndex;
-    index < urls.length && selected.length < readerPrefetchLimit;
-    index++
-  ) {
-    final String normalizedUrl = urls[index].trim();
-    final Uri? uri = Uri.tryParse(normalizedUrl);
-    if (normalizedUrl.isEmpty ||
-        uri == null ||
-        (uri.scheme != 'http' && uri.scheme != 'https') ||
-        !seen.add(normalizedUrl)) {
-      continue;
+/// An ordered index for one chapter, including mixed local and remote images.
+class ReaderPrefetchIndex {
+  ReaderPrefetchIndex(List<String> urls) {
+    for (int i = 0; i < urls.length; i++) {
+      final url = urls[i].trim();
+      final scheme = Uri.tryParse(url)?.scheme;
+      if (scheme == 'http' || scheme == 'https') _remote.add((i, url));
     }
-    selected.add(normalizedUrl);
   }
-  return selected;
+
+  final List<(int, String)> _remote = [];
+  bool get isEmpty => _remote.isEmpty;
+
+  List<String> after(int currentIndex) {
+    int low = 0;
+    int high = _remote.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      if (_remote[mid].$1 <= currentIndex) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    final selected = <String>{};
+    for (
+      int i = low;
+      i < _remote.length && selected.length < readerPrefetchLimit;
+      i++
+    ) {
+      selected.add(_remote[i].$2);
+    }
+    return selected.toList(growable: false);
+  }
 }
 
 class AppImageCaches {
   AppImageCaches._();
+
+  static final HttpFileService _imageFileService = HttpFileService(
+    httpClient: AppHttpClientFactory.create(),
+  );
 
   static final CacheManager coverCache = CacheManager(
     Config(
       'easy_copy_cover',
       stalePeriod: const Duration(days: 14),
       maxNrOfCacheObjects: 400,
+      fileService: _imageFileService,
     ),
   );
 
@@ -53,6 +67,7 @@ class AppImageCaches {
       'easy_copy_reader',
       stalePeriod: const Duration(days: 30),
       maxNrOfCacheObjects: 1600,
+      fileService: _imageFileService,
     ),
   );
 
@@ -158,9 +173,9 @@ class AppImageCaches {
 
   static Future<void> _runReaderPrefetch(_ReaderPrefetchRequest request) async {
     try {
-      await readerCache.downloadFile(
+      await readerCache.getSingleFile(
         request.url,
-        authHeaders: readerImageHeaders(request.referer),
+        headers: readerImageHeaders(request.referer),
       );
     } catch (_) {
       return;

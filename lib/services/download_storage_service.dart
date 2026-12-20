@@ -29,7 +29,6 @@ class DownloadStorageState {
     required this.isCustom,
     required this.isDocumentTree,
     required this.isWritable,
-    required this.mayBeRemovedOnUninstall,
     this.documentTreeUri = '',
     this.storageIdentity = '',
     this.comparablePath = '',
@@ -44,7 +43,6 @@ class DownloadStorageState {
       isCustom = false,
       isDocumentTree = false,
       isWritable = false,
-      mayBeRemovedOnUninstall = false,
       documentTreeUri = '',
       storageIdentity = '',
       comparablePath = '',
@@ -57,7 +55,6 @@ class DownloadStorageState {
   final bool isCustom;
   final bool isDocumentTree;
   final bool isWritable;
-  final bool mayBeRemovedOnUninstall;
   final String documentTreeUri;
   final String storageIdentity;
   final String comparablePath;
@@ -109,10 +106,10 @@ class DownloadStorageService {
         verifyWritable: verifyWritable,
       );
     }
-    final String rawBasePath = resolvedPreferences.usesCustomDirectory
+    final bool isCustom = resolvedPreferences.usesCustomDirectory;
+    final String rawBasePath = isCustom
         ? resolvedPreferences.customBasePath.trim()
         : (await _defaultBaseDirectoryProvider()).path;
-    final bool isCustom = resolvedPreferences.usesCustomDirectory;
     final bool usePickedDirectoryAsRoot =
         isCustom && resolvedPreferences.usePickedDirectoryAsRoot;
     if (rawBasePath.isEmpty) {
@@ -123,11 +120,7 @@ class DownloadStorageService {
         isCustom: isCustom,
         isDocumentTree: false,
         isWritable: false,
-        mayBeRemovedOnUninstall: _mayBeRemovedOnUninstall(
-          isCustom: isCustom,
-          basePath: rawBasePath,
-        ),
-        errorMessage: isCustom ? '尚未设置自定义缓存目录。' : '默认缓存目录不可用。',
+        errorMessage: '默认缓存目录不可用。',
       );
     }
 
@@ -154,24 +147,6 @@ class DownloadStorageService {
         isWritable: true,
         storageIdentity: 'file:$canonicalPath',
         comparablePath: canonicalPath,
-        mayBeRemovedOnUninstall: _mayBeRemovedOnUninstall(
-          isCustom: isCustom,
-          basePath: baseDirectory.path,
-        ),
-      );
-    } on FileSystemException catch (error) {
-      return DownloadStorageState(
-        preferences: resolvedPreferences,
-        basePath: baseDirectory.path,
-        rootPath: rootDirectory.path,
-        isCustom: isCustom,
-        isDocumentTree: false,
-        isWritable: false,
-        mayBeRemovedOnUninstall: _mayBeRemovedOnUninstall(
-          isCustom: isCustom,
-          basePath: baseDirectory.path,
-        ),
-        errorMessage: error.message,
       );
     } catch (error) {
       return DownloadStorageState(
@@ -181,11 +156,9 @@ class DownloadStorageService {
         isCustom: isCustom,
         isDocumentTree: false,
         isWritable: false,
-        mayBeRemovedOnUninstall: _mayBeRemovedOnUninstall(
-          isCustom: isCustom,
-          basePath: baseDirectory.path,
-        ),
-        errorMessage: error.toString(),
+        errorMessage: error is FileSystemException
+            ? error.message
+            : error.toString(),
       );
     }
   }
@@ -219,7 +192,7 @@ class DownloadStorageService {
     final String rootPath = state.rootPath.trim().isNotEmpty
         ? state.rootPath
         : state.basePath;
-    return 'file:${_normalizedPath(rootPath)}';
+    return 'file:${normalizeStoragePath(rootPath)}';
   }
 
   Future<DownloadPreferences> _loadPreferences() async {
@@ -237,23 +210,9 @@ class DownloadStorageService {
     final String treeUri = preferences.customTreeUri.trim();
     final String fallbackBasePath = preferences.displayPath;
     final bool usePickedDirectoryAsRoot = preferences.usePickedDirectoryAsRoot;
-    final String fallbackRootPath =
-        usePickedDirectoryAsRoot || fallbackBasePath.isEmpty
+    final String fallbackRootPath = usePickedDirectoryAsRoot
         ? fallbackBasePath
         : '$fallbackBasePath${Platform.pathSeparator}$downloadsDirectoryName';
-    if (treeUri.isEmpty) {
-      return DownloadStorageState(
-        preferences: preferences,
-        basePath: fallbackBasePath,
-        rootPath: fallbackRootPath,
-        isCustom: true,
-        isDocumentTree: true,
-        isWritable: false,
-        mayBeRemovedOnUninstall: false,
-        documentTreeUri: treeUri,
-        errorMessage: '尚未设置自定义缓存目录。',
-      );
-    }
 
     try {
       final DocumentTreeDirectoryResolution resolution =
@@ -275,7 +234,6 @@ class DownloadStorageService {
         isCustom: true,
         isDocumentTree: true,
         isWritable: resolution.isWritable,
-        mayBeRemovedOnUninstall: false,
         documentTreeUri: treeUri,
         storageIdentity: resolution.storageIdentity,
         comparablePath: resolution.comparablePath,
@@ -289,28 +247,10 @@ class DownloadStorageService {
         isCustom: true,
         isDocumentTree: true,
         isWritable: false,
-        mayBeRemovedOnUninstall: false,
         documentTreeUri: treeUri,
         errorMessage: error.toString(),
       );
     }
-  }
-
-  bool _mayBeRemovedOnUninstall({
-    required bool isCustom,
-    required String basePath,
-  }) {
-    if (Platform.isAndroid) {
-      final String normalizedBasePath = _normalizedPath(basePath).toLowerCase();
-      final String appSpecificMarker =
-          '${Platform.pathSeparator}android${Platform.pathSeparator}'
-          'data${Platform.pathSeparator}';
-      if (normalizedBasePath.contains(appSpecificMarker)) {
-        return true;
-      }
-      return !isCustom;
-    }
-    return Platform.isIOS;
   }
 
   Future<void> _verifyWritable(Directory rootDirectory) async {
@@ -341,8 +281,6 @@ class DownloadStorageService {
     }
     return await getApplicationDocumentsDirectory();
   }
-
-  String _normalizedPath(String value) => normalizeStoragePath(value);
 }
 
 /// 归一化路径用于比较，Windows 下忽略大小写。

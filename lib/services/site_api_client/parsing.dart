@@ -14,48 +14,50 @@ extension _SiteApiParsing on SiteApiClient {
       'email',
     ]);
     final String nickname = pickString(results, <String>['nickname', 'name']);
-    final String avatarUrl = pickString(results, <String>[
-      'avatar',
-      'avatar_url',
-    ]);
-    final String createdAt = pickString(results, <String>[
-      'createDate',
-      'datetime_created',
-      'created_at',
-    ]);
-    final List<String> memberships = <String>[
-      if (pickBool(results, 'vip')) 'VIP',
-      if (pickBool(results, 'comic_vip')) '漫画会员',
-      if (pickBool(results, 'cartoon_vip')) '动画会员',
-    ];
     return ProfileUserData(
       userId: userId,
       username: username.isEmpty ? '未命名用户' : username,
       nickname: nickname,
-      avatarUrl: avatarUrl,
-      createdAt: createdAt,
-      membershipLabel: memberships.isEmpty ? '普通会员' : memberships.join(' / '),
+    );
+  }
+
+  ({
+    Map<String, Object?> source,
+    String pathWord,
+    String title,
+    String coverUrl,
+    String href,
+  })
+  _parseComicFields(Map<String, Object?> item, {bool history = false}) {
+    final comic = _firstNonEmptyMap(item, [
+      'comic',
+      'comic_info',
+      'cartoon',
+      if (!history) 'results',
+    ]);
+    final source = comic.isEmpty ? item : comic;
+    final pathWord = pickString(source, const [
+      'path_word',
+      'pathWord',
+      'slug',
+    ]);
+    return (
+      source: source,
+      pathWord: pathWord,
+      title: pickString(source, const ['name', 'title']),
+      coverUrl: pickString(source, const ['cover', 'cover_url', 'image']),
+      href: _buildComicHref(pathWord, source, item),
     );
   }
 
   List<ProfileLibraryItem> _parseCollections(
-    Object? results, {
-    ProfileCollectionSort sort = AppConfig.defaultProfileCollectionSort,
+    List<Map<String, Object?>> results, {
+    required ProfileCollectionSort sort,
   }) {
-    final List<ProfileLibraryItem> items = _extractList(results)
+    final List<ProfileLibraryItem> items = results
         .map((Map<String, Object?> item) {
-          final Map<String, Object?> comic = _firstNonEmptyMap(item, <String>[
-            'comic',
-            'comic_info',
-            'cartoon',
-            'results',
-          ]);
-          final Map<String, Object?> source = comic.isEmpty ? item : comic;
-          final String pathWord = pickString(source, <String>[
-            'path_word',
-            'pathWord',
-            'slug',
-          ]);
+          final comic = _parseComicFields(item);
+          final source = comic.source;
           final String updatedAt = pickFirstString(
             <Map<String, Object?>>[source, item],
             const <String>[
@@ -67,48 +69,37 @@ extension _SiteApiParsing on SiteApiClient {
               'update_time',
             ],
           );
+          final latestChapterName = pickString(source, const [
+            'last_chapter_name',
+          ]);
           return ProfileLibraryItem(
-            title: pickString(source, <String>['name', 'title']),
-            coverUrl: pickString(source, <String>[
-              'cover',
-              'cover_url',
-              'image',
-            ]),
-            href: _buildComicHref(pathWord, source, item),
+            title: comic.title,
+            coverUrl: comic.coverUrl,
+            href: comic.href,
             subtitle: pickString(source, <String>[
               'author_name',
               'author',
               'subtitle',
             ]),
-            secondaryText: pickString(source, <String>[
-              'last_chapter_name',
-              'datetime_updated',
-              'status',
-            ]),
+            secondaryText: latestChapterName.isNotEmpty
+                ? '最新：$latestChapterName'
+                : pickString(source, const ['datetime_updated', 'status']),
             updatedAt: updatedAt,
+            latestChapterId: pickString(source, const ['last_chapter_id']),
           );
         })
         .where((ProfileLibraryItem item) => item.title.isNotEmpty)
         .toList(growable: false);
-    switch (sort) {
-      case ProfileCollectionSort.latestUpdate:
-        items.sort(_compareByUpdatedDesc);
-        break;
-      case ProfileCollectionSort.readingTime:
-      case ProfileCollectionSort.alphabetical:
-        break;
+    if (sort == ProfileCollectionSort.latestUpdate) {
+      items.sort(_compareByUpdatedDesc);
     }
     return items;
   }
 
-  List<ProfileHistoryItem> _parseHistory(Object? results) {
-    return _extractList(results)
+  List<ProfileHistoryItem> _parseHistory(List<Map<String, Object?>> results) {
+    return results
         .map((Map<String, Object?> item) {
-          final Map<String, Object?> comic = _firstNonEmptyMap(item, <String>[
-            'comic',
-            'comic_info',
-            'cartoon',
-          ]);
+          final comic = _parseComicFields(item, history: true);
           final Map<String, Object?> chapter = _firstNonEmptyMap(item, <String>[
             'chapter',
             'last_chapter',
@@ -117,12 +108,6 @@ extension _SiteApiParsing on SiteApiClient {
           final Map<String, Object?> browse = _firstNonEmptyMap(item, <String>[
             'browse',
             'last_browse',
-          ]);
-          final Map<String, Object?> source = comic.isEmpty ? item : comic;
-          final String pathWord = pickString(source, <String>[
-            'path_word',
-            'pathWord',
-            'slug',
           ]);
           final String chapterUuidFromChapter = pickString(
             chapter,
@@ -139,15 +124,11 @@ extension _SiteApiParsing on SiteApiClient {
               ? chapterLabelFromChapter
               : pickString(item, const <String>['last_chapter_name']);
           return ProfileHistoryItem(
-            title: pickString(source, <String>['name', 'title']),
-            coverUrl: pickString(source, <String>[
-              'cover',
-              'cover_url',
-              'image',
-            ]),
-            comicHref: _buildComicHref(pathWord, source, item),
+            title: comic.title,
+            coverUrl: comic.coverUrl,
+            comicHref: comic.href,
             chapterLabel: chapterLabel,
-            chapterHref: _buildChapterHref(pathWord, chapterUuid),
+            chapterHref: _buildChapterHref(comic.pathWord, chapterUuid),
             visitedAt: pickFirstString(
               <Map<String, Object?>>[item, browse],
               const <String>[
@@ -168,30 +149,23 @@ extension _SiteApiParsing on SiteApiClient {
   }
 
   ComicCardData _parseSearchComic(Map<String, Object?> item) {
-    final Map<String, Object?> nestedSource = _firstNonEmptyMap(
-      item,
-      const <String>['comic', 'comic_info', 'cartoon', 'results'],
-    );
-    final Map<String, Object?> source = nestedSource.isEmpty
-        ? item
-        : nestedSource;
-    final String pathWord = pickString(source, <String>[
-      'path_word',
-      'pathWord',
-      'slug',
-    ]);
-    final String authorText = _searchAuthorLabel(source);
+    final comic = _parseComicFields(item);
+    final source = comic.source;
+    final authors = _searchAuthorLinks(source);
+    final authorText = authors.isEmpty
+        ? pickString(source, const ['author_name', 'author'])
+        : authors.map((author) => author.label).join(' / ');
     return ComicCardData(
-      title: pickString(source, <String>['name', 'title']),
+      title: comic.title,
       subtitle: authorText.isEmpty ? '作者：--' : '作者：$authorText',
       secondaryText: pickString(source, <String>[
         'datetime_updated',
         'status',
         'brief',
       ]),
-      coverUrl: pickString(source, <String>['cover', 'cover_url', 'image']),
-      href: _buildComicHref(pathWord, source, item),
-      authorLinks: _searchAuthorLinks(source),
+      coverUrl: comic.coverUrl,
+      href: comic.href,
+      authorLinks: authors,
     );
   }
 
@@ -201,7 +175,7 @@ extension _SiteApiParsing on SiteApiClient {
       'member',
       'author',
     ]);
-    final int commentId = pickInt(item, const <String>['id'], fallback: 0);
+    final int commentId = pickInt(item, const <String>['id']);
     final String itemAvatar = pickString(item, const <String>[
       'user_avatar',
       'avatar',
@@ -228,31 +202,22 @@ extension _SiteApiParsing on SiteApiClient {
     );
   }
 
-  List<Map<String, Object?>> _extractList(Object? source) {
-    if (source is List) {
-      return source
-          .whereType<Map>()
-          .map(asStringKeyMap)
-          .toList(growable: false);
-    }
-    if (source is Map) {
-      final Map<String, Object?> map = asStringKeyMap(source);
-      for (final String key in <String>[
-        'list',
-        'items',
-        'comics',
-        'results',
-        'records',
-        'browse',
-        'browses',
-      ]) {
-        final Object? nested = map[key];
-        if (nested is List) {
-          return nested
-              .whereType<Map>()
-              .map(asStringKeyMap)
-              .toList(growable: false);
-        }
+  List<Map<String, Object?>> _extractList(Map<String, Object?> source) {
+    for (final key in const [
+      'list',
+      'items',
+      'comics',
+      'results',
+      'records',
+      'browse',
+      'browses',
+    ]) {
+      final nested = source[key];
+      if (nested is List) {
+        return nested
+            .whereType<Map>()
+            .map(asStringKeyMap)
+            .toList(growable: false);
       }
     }
     return const <Map<String, Object?>>[];
@@ -279,15 +244,8 @@ extension _SiteApiParsing on SiteApiClient {
     if (pathWord.isNotEmpty) {
       return AppConfig.resolvePath('/comic/$pathWord').toString();
     }
-    final String directHref = pickString(primary, <String>['href', 'url']);
-    if (directHref.isNotEmpty) {
-      return AppConfig.resolveNavigationUri(directHref).toString();
-    }
-    final String fallbackHref = pickString(fallback, <String>['href', 'url']);
-    if (fallbackHref.isNotEmpty) {
-      return AppConfig.resolveNavigationUri(fallbackHref).toString();
-    }
-    return '';
+    final href = pickFirstString([primary, fallback], const ['href', 'url']);
+    return href.isEmpty ? '' : AppConfig.resolveNavigationUri(href).toString();
   }
 
   String _buildChapterHref(String pathWord, String chapterUuid) {
@@ -299,29 +257,6 @@ extension _SiteApiParsing on SiteApiClient {
     ).toString();
   }
 
-  String _searchAuthorLabel(Map<String, Object?> source) {
-    final Object? authorValue = source['author'];
-    if (authorValue is List) {
-      final List<String> labels = authorValue
-          .whereType<Map>()
-          .map(
-            (Map value) => pickString(
-              value.map(
-                (Object? key, Object? nested) =>
-                    MapEntry(key.toString(), nested),
-              ),
-              const <String>['name', 'author_name', 'title'],
-            ),
-          )
-          .where((String value) => value.isNotEmpty)
-          .toList(growable: false);
-      if (labels.isNotEmpty) {
-        return labels.join(' / ');
-      }
-    }
-    return pickString(source, const <String>['author_name', 'author']);
-  }
-
   List<LinkAction> _searchAuthorLinks(Map<String, Object?> source) {
     final Object? authorValue = source['author'];
     if (authorValue is! List) {
@@ -329,10 +264,8 @@ extension _SiteApiParsing on SiteApiClient {
     }
     return authorValue
         .whereType<Map>()
-        .map((Map value) {
-          final Map<String, Object?> author = value.map(
-            (Object? key, Object? nested) => MapEntry(key.toString(), nested),
-          );
+        .map(asStringKeyMap)
+        .map((author) {
           final String label = pickString(author, const <String>[
             'name',
             'author_name',

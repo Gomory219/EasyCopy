@@ -2,6 +2,18 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+void syncSearchHistoryOverlay(
+  OverlayPortalController controller, {
+  required bool visible,
+}) {
+  if (visible == controller.isShowing) return;
+  if (visible) {
+    controller.show();
+  } else {
+    controller.hide();
+  }
+}
+
 /// Desktop and mobile share the same history panel and chip styling.
 class SearchHistoryPanel extends StatefulWidget {
   const SearchHistoryPanel({
@@ -94,7 +106,7 @@ class _SearchHistoryPanelState extends State<SearchHistoryPanel>
                               '最近搜索',
                               style: TextStyle(
                                 fontSize: 12,
-                                fontWeight: FontWeight.w800,
+                                fontWeight: FontWeight.w600,
                                 color: colors.onSurfaceVariant,
                               ),
                             ),

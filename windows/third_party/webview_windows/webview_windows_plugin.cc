@@ -165,11 +165,8 @@ void WebviewWindowsPlugin::HandleMethodCall(
 
   if (method_call.method_name().compare(kMethodDispose) == 0) {
     const auto* args = method_call.arguments();
-    if (args != nullptr &&
-        (std::holds_alternative<int64_t>(*args) ||
-         std::holds_alternative<int32_t>(*args))) {
-      const int64_t texture_id = args->LongValue();
-      const auto it = instances_.find(texture_id);
+    if (const auto texture_id = args ? args->TryGetLongValue() : std::nullopt) {
+      const auto it = instances_.find(*texture_id);
       if (it != instances_.end()) {
         instances_.erase(it);
         return result->Success();

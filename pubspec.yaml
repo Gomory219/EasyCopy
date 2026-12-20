@@ -41,6 +41,7 @@ dependencies:
   flutter_secure_storage: 10.3.4
   html: ^0.15.6
   http: ^1.2.2
+  rhttp: ^0.18.0
   image_picker: ^1.1.2
   package_info_plus: ^8.1.2
   path_provider: ^2.1.5
@@ -48,7 +49,7 @@ dependencies:
   sqflite: ^2.4.2
   url_launcher: ^6.3.1
   webview_flutter: ^4.13.1
-  webview_windows: ^0.4.0
+  webview_windows: 0.4.0 # windows/third_party/webview_windows matches this version.
   file_selector: ^1.1.0
   sqflite_common_ffi: ^2.4.0+3
   window_manager: ^0.5.1
@@ -69,8 +70,6 @@ dev_dependencies:
 
 dependency_overrides:
   path_provider_android: 2.3.1
-  webview_windows:
-    path: packages/webview_windows
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -84,7 +83,6 @@ flutter:
   uses-material-design: true
 
   assets:
-  - assets/icons/app_icon_rounded_1024.png
   - NOTICE
   # To add assets to your application, add an assets section, like this:
 

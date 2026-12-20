@@ -1,5 +1,3 @@
-import 'package:reader/config/app_config.dart';
-
 /// 站点 href/URI 的稳定 key 归一化。
 ///
 /// [pathKey] 用于内存态匹配；[rawPathKey] 用于持久化主键，不能改口径。
@@ -11,7 +9,7 @@ class UriKeys {
     if (uri == null) {
       return '';
     }
-    return Uri(path: AppConfig.rewriteToCurrentHost(uri).path).toString();
+    return Uri(path: uri.path).toString();
   }
 
   static String rawPathKey(String href) {
@@ -20,5 +18,17 @@ class UriKeys {
       return '';
     }
     return uri.path.trim();
+  }
+
+  static String catalogPath(String href) {
+    final path = rawPathKey(href);
+    return path.endsWith('/') ? path.substring(0, path.length - 1) : path;
+  }
+
+  static bool matchesCatalog(Uri target, String href) {
+    final candidate = Uri.tryParse(href);
+    return candidate != null &&
+        candidate.path == target.path &&
+        (candidate.scheme == 'local') == (target.scheme == 'local');
   }
 }

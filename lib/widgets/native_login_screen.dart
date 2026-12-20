@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:reader/services/login_credentials_store.dart';
+import 'package:reader/services/network_transport.dart';
 import 'package:reader/services/site_api_client.dart';
 import 'package:reader/utils/platform_capabilities.dart';
+import 'package:reader/widgets/auth_webview_common.dart';
 import 'package:reader/widgets/auth_webview_screen.dart';
 import 'package:reader/widgets/desktop_auth_webview_screen.dart';
 import 'package:reader/widgets/responsive_layout.dart';
@@ -100,12 +102,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
       if (!mounted) {
         return;
       }
-      Navigator.of(context).pop(
-        AuthSessionResult(
-          cookieHeader: result.cookieHeader,
-          cookies: result.cookies,
-        ),
-      );
+      Navigator.of(context).pop(AuthSessionResult(cookies: result.cookies));
     } catch (error) {
       if (!mounted) {
         return;
@@ -118,6 +115,14 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
   }
 
   Future<void> _openWebLogin() async {
+    if (!PlatformCapabilities.supportsDesktopWebView &&
+        NetworkTransportManager.instance.enforcesCustomProxy) {
+      setState(() {
+        _errorMessage =
+            '自定义代理模式下已禁用移动端网页登录（系统 WebView 无法应用自定义代理），请直接使用账号密码登录或切换为系统代理。';
+      });
+      return;
+    }
     final AuthSessionResult? result = await Navigator.of(context).push(
       MaterialPageRoute<AuthSessionResult>(
         builder: (BuildContext context) {
@@ -145,6 +150,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
     final ThemeData theme = Theme.of(context);
     final ColorScheme colorScheme = theme.colorScheme;
     final bool isDark = theme.brightness == Brightness.dark;
+    final bool busy = _isSubmitting || _isLoadingSavedCredentials;
 
     return Scaffold(
       backgroundColor: opaquePageBackground(context),
@@ -213,7 +219,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                               Text(
                                 '继续登录',
                                 style: theme.textTheme.titleLarge?.copyWith(
-                                  fontWeight: FontWeight.w900,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                               const SizedBox(height: 6),
@@ -234,7 +240,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                     const SizedBox(height: 22),
                     TextField(
                       controller: _usernameController,
-                      enabled: !_isSubmitting && !_isLoadingSavedCredentials,
+                      enabled: !busy,
                       textInputAction: TextInputAction.next,
                       autofillHints: const <String>[AutofillHints.username],
                       decoration: const InputDecoration(labelText: '账号'),
@@ -242,7 +248,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                     const SizedBox(height: 14),
                     TextField(
                       controller: _passwordController,
-                      enabled: !_isSubmitting && !_isLoadingSavedCredentials,
+                      enabled: !busy,
                       obscureText: _obscurePassword,
                       autofillHints: const <String>[AutofillHints.password],
                       onSubmitted: (_) => _submit(),
@@ -269,7 +275,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                       controlAffinity: ListTileControlAffinity.leading,
                       dense: true,
                       title: const Text('记住密码'),
-                      onChanged: (_isSubmitting || _isLoadingSavedCredentials)
+                      onChanged: busy
                           ? null
                           : (bool? value) {
                               final bool nextValue = value ?? false;
@@ -292,9 +298,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton(
-                        onPressed: (_isSubmitting || _isLoadingSavedCredentials)
-                            ? null
-                            : _submit,
+                        onPressed: busy ? null : _submit,
                         child: _isSubmitting
                             ? SizedBox(
                                 width: 18,
@@ -311,9 +315,7 @@ class _NativeLoginScreenState extends State<NativeLoginScreen> {
                     SizedBox(
                       width: double.infinity,
                       child: TextButton(
-                        onPressed: (_isSubmitting || _isLoadingSavedCredentials)
-                            ? null
-                            : _openWebLogin,
+                        onPressed: busy ? null : _openWebLogin,
                         child: const Text('使用网页登录 / 注册'),
                       ),
                     ),

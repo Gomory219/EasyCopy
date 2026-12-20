@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:reader/services/desktop_webview_environment.dart';
-import 'package:reader/services/site_session.dart';
-import 'package:reader/widgets/auth_webview_screen.dart';
+import 'package:reader/widgets/auth_webview_common.dart';
 import 'package:reader/widgets/settings_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_windows/webview_windows.dart';
@@ -28,10 +26,8 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
   WebviewController? _controller;
   final List<StreamSubscription<Object?>> _subscriptions =
       <StreamSubscription<Object?>>[];
-  bool _isInitializing = true;
+  bool _isInitializing = false;
   bool _isLoading = true;
-  bool _completed = false;
-  bool _controllerInitialized = false;
   String _errorMessage = '';
 
   @override
@@ -46,118 +42,91 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
       unawaited(subscription.cancel());
     }
     final WebviewController? controller = _controller;
-    if (_controllerInitialized && controller != null) {
-      unawaited(DesktopWebViewEnvironment.disposeControllerSafely(controller));
+    if (controller != null) {
+      unawaited(controller.dispose());
     }
     super.dispose();
   }
 
   Future<void> _initialize() async {
+    if (_isInitializing) return;
     setState(() {
       _isInitializing = true;
       _errorMessage = '';
     });
     final WebviewController controller = WebviewController();
+    bool initialized = false;
+    final subscriptions = <StreamSubscription<Object?>>[];
     try {
+      if (DesktopWebViewEnvironment.instance.hasProxyMismatch) {
+        if (!mounted) return;
+        setState(() {
+          _isInitializing = false;
+          _isLoading = false;
+          _errorMessage = '网络代理设置已变更，为避免登录沿用旧代理，请重启应用后再使用网页登录。';
+        });
+        return;
+      }
       await DesktopWebViewEnvironment.instance.ensureReady();
+      if (!mounted) return;
       await controller.initialize();
-      _controllerInitialized = true;
+      initialized = true;
+      if (!mounted) return;
       await controller.setUserAgent(widget.userAgent);
       await controller.setPopupWindowPolicy(
         WebviewPopupWindowPolicy.sameWindow,
       );
-      _subscriptions.add(
+      subscriptions.add(
         controller.loadingState.listen((LoadingState state) {
-          if (!mounted || _completed) {
+          if (!mounted) {
             return;
           }
           setState(() {
             _isLoading = state == LoadingState.loading;
+            if (_isLoading) _errorMessage = '';
           });
           if (state == LoadingState.navigationCompleted) {
-            unawaited(_captureCookiesIfLoggedIn());
+            unawaited(captureWebViewLogin(context, controller.executeScript));
           }
         }),
       );
-      _subscriptions.add(
-        controller.onLoadError.listen((WebErrorStatus error) {
-          if (!mounted || _completed) {
+      subscriptions.add(
+        controller.onLoadError.listen((_) {
+          if (!mounted) {
             return;
           }
           setState(() {
             _isLoading = false;
-            _errorMessage = '网页登录加载失败';
+            _errorMessage = '登录页面加载失败';
           });
         }),
       );
       await controller.loadUrl(widget.loginUri.toString());
       if (!mounted) {
-        if (_controllerInitialized) {
-          await DesktopWebViewEnvironment.disposeControllerSafely(controller);
-        }
         return;
       }
       setState(() {
         _controller = controller;
+        _subscriptions.addAll(subscriptions);
         _isInitializing = false;
       });
-    } catch (error) {
-      if (_controllerInitialized) {
-        await DesktopWebViewEnvironment.disposeControllerSafely(controller);
-      }
+    } catch (_) {
       if (!mounted) {
         return;
       }
       setState(() {
         _isInitializing = false;
         _isLoading = false;
-        _errorMessage = error is DesktopWebViewUnavailableException
-            ? error.message
-            : '网页登录不可用';
+        _errorMessage = '网页登录不可用';
       });
-    }
-  }
-
-  Future<void> _captureCookiesIfLoggedIn() async {
-    if (_completed) {
-      return;
-    }
-    final WebviewController? controller = _controller;
-    if (controller == null) {
-      return;
-    }
-    try {
-      final Object? rawCookies = await controller.executeScript(
-        'document.cookie',
-      );
-      final String cookieHeader = _normalizeJavaScriptString(rawCookies);
-      if (!cookieHeader.contains('token=')) {
-        return;
+    } finally {
+      if (!identical(_controller, controller)) {
+        for (final subscription in subscriptions) {
+          await subscription.cancel();
+        }
+        if (initialized) await controller.dispose();
       }
-      final Map<String, String> cookies = SiteSession.parseCookieHeader(
-        cookieHeader,
-      );
-      if ((cookies['token'] ?? '').isEmpty || !mounted) {
-        return;
-      }
-      _completed = true;
-      Navigator.of(
-        context,
-      ).pop(AuthSessionResult(cookieHeader: cookieHeader, cookies: cookies));
-    } catch (_) {
-      return;
     }
-  }
-
-  String _normalizeJavaScriptString(Object? value) {
-    if (value is String) {
-      final String trimmed = value.trim();
-      if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-        return jsonDecode(trimmed) as String;
-      }
-      return trimmed;
-    }
-    return value?.toString() ?? '';
   }
 
   Future<void> _openExternalLogin() async {
@@ -167,14 +136,15 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
-    final ColorScheme colorScheme = theme.colorScheme;
     final WebviewController? controller = _controller;
     return Scaffold(
       appBar: AppBar(
         title: const Text('登录'),
         actions: <Widget>[
           IconButton(
-            onPressed: controller == null
+            onPressed: _isInitializing
+                ? null
+                : controller == null
                 ? _initialize
                 : () => unawaited(controller.reload()),
             icon: const Icon(Icons.refresh_rounded),
@@ -187,9 +157,9 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
       ),
       body: Stack(
         children: <Widget>[
-          if (controller != null)
+          if (controller != null && _errorMessage.isEmpty)
             Positioned.fill(child: Webview(controller))
-          else
+          else if (_errorMessage.isNotEmpty)
             Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 360),
@@ -198,17 +168,11 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      Icon(
-                        Icons.web_asset_off_rounded,
-                        size: 42,
-                        color: colorScheme.error,
-                      ),
-                      const SizedBox(height: 14),
                       Text(
-                        _errorMessage.isEmpty ? '网页登录准备中' : _errorMessage,
+                        _errorMessage,
                         textAlign: TextAlign.center,
                         style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                       const SizedBox(height: 16),
@@ -222,13 +186,7 @@ class _DesktopAuthWebViewScreenState extends State<DesktopAuthWebViewScreen> {
                 ),
               ),
             ),
-          if (_isInitializing || _isLoading)
-            const Positioned.fill(
-              child: ColoredBox(
-                color: Color(0x1AFFFFFF),
-                child: Center(child: CircularProgressIndicator()),
-              ),
-            ),
+          if (_isInitializing || _isLoading) webViewLoginProgress,
         ],
       ),
     );

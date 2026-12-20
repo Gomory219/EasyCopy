@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:math' as math;
+import 'dart:collection';
 
 import 'package:flutter/material.dart';
 import 'package:reader/models/app_preferences.dart';
@@ -37,10 +37,12 @@ class ReaderCommentsController {
   final TextEditingController textController = TextEditingController();
   final ScrollController scrollController = ScrollController();
 
+  final List<ChapterComment> _loadedComments = [];
   List<ChapterComment> _items = const <ChapterComment>[];
   String _chapterId = '';
+  int _requestGeneration = 0;
+  final Set<String> _identities = {};
   String _error = '';
-  int _total = 0;
   int _loadedStartOffset = 0;
   bool _isLoading = false;
   bool _isLoadingMore = false;
@@ -60,13 +62,7 @@ class ReaderCommentsController {
   void prepare(ReaderPageData page, {required bool resetForNewChapter}) {
     final String nextChapterId = chapterIdForPage(page);
     if (!preferences().showChapterComments || nextChapterId.isEmpty) {
-      _chapterId = '';
-      _error = '';
-      _items = const <ChapterComment>[];
-      _total = 0;
-      _loadedStartOffset = 0;
-      _isLoading = false;
-      _isLoadingMore = false;
+      _resetFeed('', loading: false);
       if (resetForNewChapter) {
         textController.clear();
       }
@@ -75,9 +71,7 @@ class ReaderCommentsController {
     }
 
     final bool shouldRefresh =
-        resetForNewChapter ||
-        _chapterId != nextChapterId ||
-        (_items.isEmpty && _error.isEmpty);
+        resetForNewChapter || _chapterId != nextChapterId;
     if (!shouldRefresh || (_isLoading && _chapterId == nextChapterId)) {
       return;
     }
@@ -95,93 +89,52 @@ class ReaderCommentsController {
     if (nextChapterId.isEmpty || !preferences().showChapterComments) {
       return;
     }
-    if (!isDisposed()) {
-      final ReaderPageData? current = currentPage();
-      if (current == null || chapterIdForPage(current) != nextChapterId) {
-        return;
-      }
+    bool isCurrentChapter() {
+      final active = currentPage();
+      return active != null && chapterIdForPage(active) == nextChapterId;
     }
 
-    final List<ChapterComment> existingComments =
-        append && _chapterId == nextChapterId
-        ? _items
-        : const <ChapterComment>[];
-    ReaderCommentPageWindow? appendWindow;
+    if (isDisposed() || !isCurrentChapter()) return;
+    final bool keepExisting =
+        append && _chapterId == nextChapterId && _items.isNotEmpty;
+    ReaderCommentPageWindow? window;
     if (append) {
       if (_isLoading || _isLoadingMore) return;
-      appendWindow = nextCommentWindow(loadedStartOffset: _loadedStartOffset);
-      if (appendWindow.isEmpty) return;
-    }
-
-    if (!append) {
-      _chapterId = nextChapterId;
-      _error = '';
-      _items = const <ChapterComment>[];
-      _total = 0;
-      _loadedStartOffset = 0;
-      _isLoading = true;
-      _isLoadingMore = false;
-      _notify();
-    } else {
+      window = nextCommentWindow(loadedStartOffset: _loadedStartOffset);
+      if (window.isEmpty) return;
       _isLoadingMore = true;
-      _notify();
+    } else {
+      _resetFeed(nextChapterId, loading: true);
     }
+    final int generation = _requestGeneration;
+    _notify();
+
+    bool isCurrentRequest() =>
+        !isDisposed() && generation == _requestGeneration;
 
     try {
-      final (
-        ChapterCommentFeed feed,
-        int loadedStartOffset,
-        int resolvedTotal,
-      ) = append
-          ? await _loadAscendingPage(
-              chapterId: nextChapterId,
-              window: appendWindow!,
-              fallbackTotal: _total,
-            )
-          : await _loadInitialPage(nextChapterId);
-      if (isDisposed()) return;
-      final ReaderPageData? current = currentPage();
-      if (current == null || chapterIdForPage(current) != nextChapterId) {
-        _clearLoadingIfCurrent(nextChapterId);
-        return;
-      }
+      final (comments, offset) = await _loadPage(nextChapterId, window);
+      if (!isCurrentRequest() || !isCurrentChapter()) return;
       _chapterId = nextChapterId;
-      _items = append
-          ? mergeReaderCommentsByIdentity(existingComments, feed.comments)
-          : mergeReaderCommentsByIdentity(
-              const <ChapterComment>[],
-              feed.comments,
-            );
-      _total = resolvedTotal > 0 ? resolvedTotal : _items.length;
-      _loadedStartOffset = loadedStartOffset;
-      _error = '';
-      _isLoading = false;
-      _isLoadingMore = false;
-      _notify();
-    } catch (error) {
-      if (isDisposed()) return;
-      final ReaderPageData? current = currentPage();
-      if (current == null || chapterIdForPage(current) != nextChapterId) {
-        _clearLoadingIfCurrent(nextChapterId);
-        return;
+      for (final comment in normalizeCommentPage(comments)) {
+        if (_identities.add(readerCommentIdentity(comment))) {
+          _loadedComments.add(comment);
+        }
       }
-      final String message = error is SiteApiException
-          ? error.message
-          : '评论加载失败，请稍后重试。';
-      if (append && existingComments.isNotEmpty) {
+      _items = UnmodifiableListView(_loadedComments);
+      _loadedStartOffset = offset;
+      _error = '';
+    } catch (error) {
+      if (isCurrentRequest() && isCurrentChapter() && !keepExisting) {
+        _clearComments(nextChapterId);
+        _error = error is SiteApiException ? error.message : '评论加载失败，请稍后重试。';
+      }
+    } finally {
+      if (isCurrentRequest() && _chapterId == nextChapterId) {
         _isLoading = false;
         _isLoadingMore = false;
         _notify();
-        return;
       }
-      _chapterId = nextChapterId;
-      _error = message;
-      _items = const <ChapterComment>[];
-      _total = 0;
-      _loadedStartOffset = 0;
-      _isLoading = false;
-      _isLoadingMore = false;
-      _notify();
     }
   }
 
@@ -212,11 +165,9 @@ class ReaderCommentsController {
       return;
     }
 
-    if (!session.isAuthenticated || (session.token ?? '').isEmpty) {
+    if (!session.isAuthenticated) {
       await onRequestAuth();
-      if (!session.isAuthenticated || (session.token ?? '').isEmpty) {
-        return;
-      }
+      if (!session.isAuthenticated) return;
     }
 
     if (isDisposed()) return;
@@ -228,6 +179,7 @@ class ReaderCommentsController {
         chapterId: nextChapterId,
         content: content,
       );
+      if (isDisposed()) return;
       textController.clear();
       onShowMessage('已发送评论');
       await load(page);
@@ -252,70 +204,41 @@ class ReaderCommentsController {
     scrollController.dispose();
   }
 
-  Future<(ChapterCommentFeed, int, int)> _loadInitialPage(
+  Future<(List<ChapterComment>, int)> _loadPage(
     String chapterId,
+    ReaderCommentPageWindow? window,
   ) async {
-    final ChapterCommentFeed probe = await apiClient.loadChapterComments(
-      chapterId: chapterId,
-      limit: 1,
-      offset: 0,
-    );
-    final int probeTotal = probe.total > 0
-        ? probe.total
-        : probe.comments.length;
-    if (probeTotal <= 0) {
-      return (probe, 0, 0);
+    if (window == null) {
+      final probe = await apiClient.loadChapterComments(
+        chapterId: chapterId,
+        limit: readerCommentPageSize,
+        offset: 0,
+      );
+      if (probe.total <= probe.comments.length) return (probe.comments, 0);
+      window = initialCommentWindow(total: probe.total);
     }
-
-    final ReaderCommentPageWindow window = probeTotal <= 1
-        ? const ReaderCommentPageWindow(offset: 0, limit: readerCommentPageSize)
-        : initialCommentWindow(total: probeTotal);
-    final ChapterCommentFeed rawFeed = await apiClient.loadChapterComments(
+    final feed = await apiClient.loadChapterComments(
       chapterId: chapterId,
       limit: window.limit,
       offset: window.offset,
     );
-    final int resolvedTotal = rawFeed.total > 0
-        ? rawFeed.total
-        : math.max(probeTotal, rawFeed.comments.length);
-    return (
-      ChapterCommentFeed(
-        total: resolvedTotal,
-        comments: normalizeCommentPage(rawFeed.comments),
-      ),
-      window.offset,
-      resolvedTotal,
-    );
+    return (feed.comments, window.offset);
   }
 
-  Future<(ChapterCommentFeed, int, int)> _loadAscendingPage({
-    required String chapterId,
-    required ReaderCommentPageWindow window,
-    required int fallbackTotal,
-  }) async {
-    final ChapterCommentFeed rawFeed = await apiClient.loadChapterComments(
-      chapterId: chapterId,
-      limit: window.limit,
-      offset: window.offset,
-    );
-    final int resolvedTotal = rawFeed.total > 0 ? rawFeed.total : fallbackTotal;
-    return (
-      ChapterCommentFeed(
-        total: resolvedTotal,
-        comments: normalizeCommentPage(rawFeed.comments),
-      ),
-      window.offset,
-      resolvedTotal,
-    );
-  }
-
-  void _clearLoadingIfCurrent(String chapterId) {
-    if (_chapterId != chapterId) {
-      return;
-    }
-    _isLoading = false;
+  void _resetFeed(String chapterId, {required bool loading}) {
+    _requestGeneration++;
+    _clearComments(chapterId);
+    _error = '';
+    _isLoading = loading;
     _isLoadingMore = false;
-    _notify();
+  }
+
+  void _clearComments(String chapterId) {
+    _chapterId = chapterId;
+    _identities.clear();
+    _loadedComments.clear();
+    _items = const <ChapterComment>[];
+    _loadedStartOffset = 0;
   }
 
   void _notify() {

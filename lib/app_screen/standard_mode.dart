@@ -28,8 +28,6 @@ extension _AppScreenStandardMode on _AppScreenState {
       key: const ValueKey<String>('standard-scaffold'),
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       extendBody: true,
-      floatingActionButton: _buildSortFab(context),
-      floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
       bottomNavigationBar: MobileFloatingNavBar(
         selectedIndex: _nav.selectedIndex,
         destinations: appDestinations,
@@ -48,11 +46,10 @@ extension _AppScreenStandardMode on _AppScreenState {
       child: Scaffold(
         key: const ValueKey<String>('standard-scaffold'),
         backgroundColor: Colors.transparent,
-        floatingActionButton: _buildSortFab(context),
-        floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
         body: Column(
           children: <Widget>[
             DesktopTitleBar(
+              shortcuts: _preferencesController.shortcutPreferences,
               showBackButton: _routes.shouldShowBackButton,
               onBack: () => unawaited(_handleBackNavigation()),
               isLoading: _isLoading,
@@ -134,143 +131,6 @@ extension _AppScreenStandardMode on _AppScreenState {
     }
   }
 
-  Widget? _buildSortFab(BuildContext context) {
-    if (AppConfig.profileSubviewForUri(_currentUri) !=
-        ProfileSubview.collections) {
-      return null;
-    }
-    final SitePage? page = _page;
-    if (page is! ProfilePageData && !_isLoading) {
-      return null;
-    }
-
-    final ProfileCollectionSort sort =
-        _currentUri.queryParameters.containsKey('sort')
-        ? AppConfig.profileCollectionSortForUri(_currentUri)
-        : _preferencesController.profileCollectionSort;
-    final bool isLoggedIn = page is ProfilePageData
-        ? page.isLoggedIn
-        : _services.session.isAuthenticated;
-    final bool supportsAlphabetical = !isLoggedIn;
-    final ProfileCollectionSort effectiveSort = _effectiveProfileCollectionSort(
-      sort,
-    );
-    final ProfileCollectionSort nextSort = _nextProfileCollectionSort(
-      effectiveSort,
-      supportsAlphabetical: supportsAlphabetical,
-    );
-
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-
-    return FloatingActionButton.small(
-      heroTag: 'profile-collection-sort',
-      tooltip: _profileCollectionSortLabel(effectiveSort),
-      elevation: 2,
-      hoverElevation: 4,
-      focusElevation: 2,
-      highlightElevation: 6,
-      backgroundColor: colorScheme.surfaceContainerHigh,
-      foregroundColor: colorScheme.primary,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          color: colorScheme.primary.withValues(alpha: 0.15),
-          width: 1.2,
-        ),
-      ),
-      onPressed: _isLoading
-          ? null
-          : () {
-              unawaited(
-                _preferencesController.setProfileCollectionSort(nextSort),
-              );
-              _showNotice('已切换为${_profileCollectionSortLabel(nextSort)}排序');
-              _openProfileSubview(
-                ProfileSubview.collections,
-                collectionSort: nextSort,
-                historyMode: NavigationIntent.preserve,
-              );
-            },
-      child: _isLoading
-          ? SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                valueColor: AlwaysStoppedAnimation<Color>(colorScheme.primary),
-              ),
-            )
-          : AnimatedSwitcher(
-              duration: const Duration(milliseconds: 250),
-              transitionBuilder: (Widget child, Animation<double> animation) {
-                return ScaleTransition(
-                  scale: animation,
-                  child: FadeTransition(opacity: animation, child: child),
-                );
-              },
-              child: _buildSortIconWidget(context, effectiveSort),
-            ),
-    );
-  }
-
-  ProfileCollectionSort _nextProfileCollectionSort(
-    ProfileCollectionSort sort, {
-    required bool supportsAlphabetical,
-  }) {
-    return switch (sort) {
-      ProfileCollectionSort.latestUpdate => ProfileCollectionSort.readingTime,
-      ProfileCollectionSort.readingTime =>
-        supportsAlphabetical
-            ? ProfileCollectionSort.alphabetical
-            : ProfileCollectionSort.latestUpdate,
-      ProfileCollectionSort.alphabetical => ProfileCollectionSort.latestUpdate,
-    };
-  }
-
-  Widget _buildSortIconWidget(
-    BuildContext context,
-    ProfileCollectionSort sort,
-  ) {
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    switch (sort) {
-      case ProfileCollectionSort.latestUpdate:
-        return Icon(
-          Icons.auto_awesome_rounded,
-          key: const ValueKey<ProfileCollectionSort>(
-            ProfileCollectionSort.latestUpdate,
-          ),
-          size: 20,
-          color: colorScheme.primary,
-        );
-      case ProfileCollectionSort.readingTime:
-        return Icon(
-          Icons.history_rounded,
-          key: const ValueKey<ProfileCollectionSort>(
-            ProfileCollectionSort.readingTime,
-          ),
-          size: 20,
-          color: colorScheme.primary,
-        );
-      case ProfileCollectionSort.alphabetical:
-        return Icon(
-          Icons.sort_by_alpha_rounded,
-          key: const ValueKey<ProfileCollectionSort>(
-            ProfileCollectionSort.alphabetical,
-          ),
-          size: 20,
-          color: colorScheme.primary,
-        );
-    }
-  }
-
-  String _profileCollectionSortLabel(ProfileCollectionSort sort) {
-    return switch (sort) {
-      ProfileCollectionSort.latestUpdate => '最近更新',
-      ProfileCollectionSort.readingTime => '阅读时间',
-      ProfileCollectionSort.alphabetical => 'A-Z',
-    };
-  }
-
   Widget _buildStandardBody(BuildContext context) {
     final List<Widget> slivers = _buildStandardBodySlivers(context);
 
@@ -320,45 +180,31 @@ extension _AppScreenStandardMode on _AppScreenState {
     );
   }
 
-  Widget _hPaddedBox(Widget child) {
-    return SliverLayoutBuilder(
-      builder: (BuildContext context, constraints) {
-        return SliverPadding(
-          padding: standardContentPadding(context),
-          sliver: SliverToBoxAdapter(child: child),
-        );
-      },
-    );
-  }
+  Widget _hPaddedBox(Widget child) =>
+      _hPaddedSliver(SliverToBoxAdapter(child: child));
 
-  Widget _hPaddedSliver(Widget sliver) {
-    return SliverLayoutBuilder(
-      builder: (BuildContext context, constraints) {
-        return SliverPadding(
-          padding: standardContentPadding(context),
-          sliver: sliver,
-        );
-      },
-    );
-  }
+  Widget _hPaddedSliver(Widget sliver) =>
+      SliverPadding(padding: standardContentPadding(context), sliver: sliver);
 
   List<Widget> _buildStandardBodySlivers(BuildContext context) {
     final List<Widget> slivers = <Widget>[
       const SliverToBoxAdapter(child: SizedBox(height: 16)),
     ];
 
-    if (_errorMessage != null && _page == null) {
-      slivers.addAll(_buildErrorSections(context));
+    final SitePage? rawPage = _page;
+    if ((_errorMessage != null && rawPage == null) ||
+        rawPage is UnknownPageData) {
+      slivers.addAll(_buildErrorSections(_errorMessage ?? '暂不支持此页面。'));
       slivers.add(_buildBottomInsetSliver(context));
       return slivers;
     }
 
     slivers.addAll(_buildStandardTopContent(context));
 
-    if (_page == null) {
+    if (rawPage == null) {
       slivers.addAll(_buildLoadingSections(context));
     } else {
-      final SitePage page = _page!;
+      final SitePage page = _displayFilter.apply(rawPage);
       if (page is HomePageData) {
         slivers.addAll(_buildHomeSections(page));
       } else if (page is DiscoverPageData) {
@@ -369,8 +215,6 @@ extension _AppScreenStandardMode on _AppScreenState {
         slivers.addAll(_buildDetailSections(page));
       } else if (page is ProfilePageData) {
         slivers.addAll(_buildProfileSections(page));
-      } else if (page is UnknownPageData) {
-        slivers.addAll(_buildMessageSections(page.message));
       }
     }
 

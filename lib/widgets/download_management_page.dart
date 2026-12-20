@@ -12,6 +12,12 @@ part 'download_management_page/cached_library_section.dart';
 part 'download_management_page/queue_section.dart';
 part 'download_management_page/storage_section.dart';
 
+String _comicTitle(String title) =>
+    ChineseConverter.instance.convert(title.trim().isEmpty ? '未命名漫画' : title);
+
+String _chapterTitle(String title, {String fallback = '未命名章节'}) =>
+    ChineseConverter.instance.convert(title.trim().isEmpty ? fallback : title);
+
 class DownloadManagementEntryCard extends StatelessWidget {
   const DownloadManagementEntryCard({
     required this.statusLabel,
@@ -51,11 +57,7 @@ class DownloadManagementEntryCard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           if (noteLabel != null && noteLabel!.trim().isNotEmpty) ...<Widget>[
-            _InfoRow(
-              icon: Icons.sync_rounded,
-              text: noteLabel!,
-              color: colorScheme.secondary,
-            ),
+            _InfoRow(icon: Icons.sync_rounded, text: noteLabel!),
             const SizedBox(height: 16),
           ] else
             const SizedBox(height: 2),
@@ -125,24 +127,127 @@ class DownloadManagementPage extends StatelessWidget {
   final VoidCallback? onResetStorageDirectory;
   final AsyncValueGetter<String>? onRescanStorageDirectory;
 
+  bool get _canTransferArchives =>
+      !storageBusyListenable.value && migrationProgressListenable.value == null;
+
   @override
   Widget build(BuildContext context) {
+    final storageActivity = Listenable.merge([
+      storageBusyListenable,
+      migrationProgressListenable,
+    ]);
+    Widget content = CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
+          sliver: SliverMainAxisGroup(
+            slivers: <Widget>[
+              SliverToBoxAdapter(
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([
+                    queueListenable,
+                    queueLoadingListenable,
+                    storageBusyListenable,
+                    ChineseConverter.instance,
+                  ]),
+                  builder: (context, _) => _CurrentTaskSection(
+                    snapshot: queueListenable.value,
+                    isLoading: queueLoadingListenable.value,
+                    storageBusy: storageBusyListenable.value,
+                    onPauseQueue: onPauseQueue,
+                    onResumeQueue: onResumeQueue,
+                  ),
+                ),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              ValueListenableBuilder<List<CachedComicLibraryEntry>>(
+                valueListenable: cachedComicsListenable,
+                builder: (context, cachedComics, _) {
+                  final cachedKeys = _cachedComicKeys(cachedComics);
+                  return ListenableBuilder(
+                    listenable: Listenable.merge([
+                      queueListenable,
+                      queueLoadingListenable,
+                      ChineseConverter.instance,
+                    ]),
+                    builder: (context, _) => _QueueSection(
+                      snapshot: queueListenable.value,
+                      isLoading: queueLoadingListenable.value,
+                      cachedComicKeys: cachedKeys,
+                      onClearQueue: onClearQueue,
+                      onStopComicTasks: onStopComicTasks,
+                      onRemoveComic: onRemoveComic,
+                      onRemoveTask: onRemoveTask,
+                      onRetryTask: onRetryTask,
+                    ),
+                  );
+                },
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              SliverToBoxAdapter(
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([
+                    cachedComicsListenable,
+                    cachedComicsLoadingListenable,
+                    cachedComicsFailedListenable,
+                    storageActivity,
+                    ChineseConverter.instance,
+                  ]),
+                  builder: (context, _) => _CachedLibrarySection(
+                    comics: cachedComicsListenable.value,
+                    isLoading: cachedComicsLoadingListenable.value,
+                    failed: cachedComicsFailedListenable.value,
+                    canExport: _canTransferArchives,
+                    onOpenCachedComic: (item) {
+                      Navigator.of(context).pop();
+                      onOpenCachedComic(item);
+                    },
+                    onDeleteCachedComic: onDeleteCachedComic,
+                    onExportComic: onExportComic,
+                  ),
+                ),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 16)),
+              SliverToBoxAdapter(
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([
+                    storageStateListenable,
+                    storageActivity,
+                  ]),
+                  builder: (context, _) => _StorageSection(
+                    state: storageStateListenable.value,
+                    busy: storageBusyListenable.value,
+                    migrationProgress: migrationProgressListenable.value,
+                    supportsCustomDirs: supportsCustomDirs,
+                    onPickStorageDirectory: onPickStorageDirectory,
+                    onResetStorageDirectory: onResetStorageDirectory,
+                    onRescanStorageDirectory: onRescanStorageDirectory,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    if (usesWideLayout(context)) {
+      content = Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 920),
+          child: content,
+        ),
+      );
+    }
     return Scaffold(
       backgroundColor: opaquePageBackground(context),
       appBar: AppBar(
         title: const Text('下载管理'),
         actions: <Widget>[
           ListenableBuilder(
-            listenable: Listenable.merge(<Listenable>[
-              storageBusyListenable,
-              migrationProgressListenable,
-            ]),
+            listenable: storageActivity,
             builder: (BuildContext context, Widget? _) => TextButton.icon(
-              onPressed:
-                  storageBusyListenable.value ||
-                      migrationProgressListenable.value != null
-                  ? null
-                  : onImportArchive,
+              onPressed: _canTransferArchives ? onImportArchive : null,
               icon: const Icon(Icons.file_upload_outlined),
               label: const Text('导入'),
             ),
@@ -150,84 +255,7 @@ class DownloadManagementPage extends StatelessWidget {
           const SizedBox(width: 8),
         ],
       ),
-      body: SafeArea(
-        child: ListenableBuilder(
-          listenable: Listenable.merge(<Listenable>[
-            queueListenable,
-            queueLoadingListenable,
-            storageStateListenable,
-            storageBusyListenable,
-            migrationProgressListenable,
-            cachedComicsListenable,
-            cachedComicsLoadingListenable,
-            cachedComicsFailedListenable,
-            ChineseConverter.instance,
-          ]),
-          builder: (BuildContext context, Widget? _) {
-            final DownloadQueueSnapshot snapshot = queueListenable.value;
-            final List<CachedComicLibraryEntry> cachedComics =
-                cachedComicsListenable.value;
-            Widget content = ListView(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
-              children: <Widget>[
-                _CurrentTaskSection(
-                  snapshot: snapshot,
-                  isLoading: queueLoadingListenable.value,
-                  storageBusy: storageBusyListenable.value,
-                  onPauseQueue: onPauseQueue,
-                  onResumeQueue: onResumeQueue,
-                ),
-                const SizedBox(height: 16),
-                _QueueSection(
-                  snapshot: snapshot,
-                  isLoading: queueLoadingListenable.value,
-                  cachedComicMap: _cachedComicMap(cachedComics),
-                  onClearQueue: onClearQueue,
-                  onStopComicTasks: onStopComicTasks,
-                  onRemoveComic: onRemoveComic,
-                  onRemoveTask: onRemoveTask,
-                  onRetryTask: onRetryTask,
-                ),
-                const SizedBox(height: 16),
-                _CachedLibrarySection(
-                  comics: cachedComics,
-                  isLoading: cachedComicsLoadingListenable.value,
-                  failed: cachedComicsFailedListenable.value,
-                  canExport:
-                      !storageBusyListenable.value &&
-                      migrationProgressListenable.value == null,
-                  onOpenCachedComic: (CachedComicLibraryEntry item) {
-                    Navigator.of(context).pop();
-                    onOpenCachedComic(item);
-                  },
-                  onDeleteCachedComic: onDeleteCachedComic,
-                  onExportComic: onExportComic,
-                ),
-                const SizedBox(height: 16),
-                _StorageSection(
-                  state: storageStateListenable.value,
-                  busy: storageBusyListenable.value,
-                  migrationProgress: migrationProgressListenable.value,
-                  supportsCustomDirs: supportsCustomDirs,
-                  onPickStorageDirectory: onPickStorageDirectory,
-                  onResetStorageDirectory: onResetStorageDirectory,
-                  onRescanStorageDirectory: onRescanStorageDirectory,
-                ),
-              ],
-            );
-            if (usesWideLayout(context)) {
-              content = Align(
-                alignment: Alignment.topCenter,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 920),
-                  child: content,
-                ),
-              );
-            }
-            return content;
-          },
-        ),
-      ),
+      body: SafeArea(child: content),
     );
   }
 }

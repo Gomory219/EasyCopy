@@ -27,13 +27,6 @@ class _CurrentTaskSection extends StatelessWidget {
     if (activeTask == null) {
       return const AppSurfaceCard(title: '当前任务', child: Text('队列空闲。'));
     }
-    final ChineseConverter converter = ChineseConverter.instance;
-    final String comicTitle = activeTask.comicTitle.trim().isEmpty
-        ? '未命名漫画'
-        : activeTask.comicTitle;
-    final String chapterLabel = activeTask.chapterLabel.trim().isEmpty
-        ? '未命名章节'
-        : activeTask.chapterLabel;
     return AppSurfaceCard(
       title: '当前任务',
       action: FilledButton.tonal(
@@ -46,14 +39,14 @@ class _CurrentTaskSection extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
-            converter.convert(comicTitle),
+            _comicTitle(activeTask.comicTitle),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
           ),
           const SizedBox(height: 6),
           Text(
-            converter.convert(chapterLabel),
+            _chapterTitle(activeTask.chapterLabel),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -65,7 +58,7 @@ class _CurrentTaskSection extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           Text(
-            converter.convert(
+            ChineseConverter.instance.convert(
               activeTask.progressLabel.isEmpty
                   ? (snapshot.isPaused ? '队列已暂停' : '准备缓存')
                   : activeTask.progressLabel,
@@ -87,7 +80,7 @@ class _QueueSection extends StatelessWidget {
   const _QueueSection({
     required this.snapshot,
     required this.isLoading,
-    required this.cachedComicMap,
+    required this.cachedComicKeys,
     required this.onClearQueue,
     required this.onStopComicTasks,
     required this.onRemoveComic,
@@ -97,7 +90,7 @@ class _QueueSection extends StatelessWidget {
 
   final DownloadQueueSnapshot snapshot;
   final bool isLoading;
-  final Map<String, CachedComicLibraryEntry> cachedComicMap;
+  final Set<String> cachedComicKeys;
   final VoidCallback onClearQueue;
   final ValueChanged<DownloadQueueTask> onStopComicTasks;
   final ValueChanged<DownloadQueueTask> onRemoveComic;
@@ -107,17 +100,21 @@ class _QueueSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (isLoading) {
-      return const AppSurfaceCard(
-        title: '缓存队列',
-        child: Center(child: CircularProgressIndicator()),
+      return const SliverToBoxAdapter(
+        child: AppSurfaceCard(
+          title: '缓存队列',
+          child: Center(child: CircularProgressIndicator()),
+        ),
       );
     }
     if (snapshot.isEmpty) {
-      return const AppSurfaceCard(title: '缓存队列', child: Text('当前没有待处理章节。'));
+      return const SliverToBoxAdapter(
+        child: AppSurfaceCard(title: '缓存队列', child: Text('当前没有待处理章节。')),
+      );
     }
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
     final List<_QueuedComicGroup> groups = _groupQueue(snapshot.tasks);
-    return AppSurfaceCard(
+    return AppSliverSurface(
       title: '缓存队列',
       action: OutlinedButton.icon(
         onPressed: onClearQueue,
@@ -130,30 +127,84 @@ class _QueueSection extends StatelessWidget {
           visualDensity: VisualDensity.compact,
         ),
       ),
-      child: Column(
-        children: groups
-            .map((_QueuedComicGroup group) {
-              final CachedComicLibraryEntry? cachedComic =
-                  cachedComicMap[group.task.comicKey];
-              return Padding(
-                padding: EdgeInsets.only(
-                  bottom: identical(group, groups.last) ? 0 : 12,
-                ),
-                child: _QueueGroupRow(
-                  group: group,
-                  hasCachedContent: cachedComic != null,
-                  onStopComicTasks: () => onStopComicTasks(group.task),
-                  onRemoveComic: () => onRemoveComic(group.task),
-                  onRemoveTask: group.singleTask == null
-                      ? null
-                      : () => onRemoveTask(group.singleTask!),
-                  onRetryTask: group.failedTask == null
-                      ? null
-                      : () => onRetryTask(group.failedTask!),
-                ),
-              );
-            })
-            .toList(growable: false),
+      sliver: SliverList.builder(
+        itemCount: groups.length,
+        itemBuilder: (context, index) {
+          final group = groups[index];
+          return Padding(
+            padding: EdgeInsets.only(
+              bottom: index == groups.length - 1 ? 0 : 12,
+            ),
+            child: _QueueGroupRow(
+              group: group,
+              hasCachedContent: cachedComicKeys.contains(group.task.comicKey),
+              onStopComicTasks: () => onStopComicTasks(group.task),
+              onRemoveComic: () => onRemoveComic(group.task),
+              onRemoveTask: group.singleTask == null
+                  ? null
+                  : () => onRemoveTask(group.singleTask!),
+              onRetryTask: group.failedTask == null
+                  ? null
+                  : () => onRetryTask(group.failedTask!),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _StatusBadge extends StatelessWidget {
+  const _StatusBadge({required this.status});
+
+  final DownloadQueueTaskStatus status;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    final ({Color background, Color foreground, String label}) config =
+        switch (status) {
+          DownloadQueueTaskStatus.queued => (
+            background: colorScheme.surfaceContainerHighest,
+            foreground: colorScheme.onSurface,
+            label: '等待中',
+          ),
+          DownloadQueueTaskStatus.parsing => (
+            background: colorScheme.secondaryContainer,
+            foreground: colorScheme.onSecondaryContainer,
+            label: '解析中',
+          ),
+          DownloadQueueTaskStatus.downloading => (
+            background: colorScheme.primaryContainer,
+            foreground: colorScheme.onPrimaryContainer,
+            label: '下载中',
+          ),
+          DownloadQueueTaskStatus.paused => (
+            background: colorScheme.tertiaryContainer,
+            foreground: colorScheme.onTertiaryContainer,
+            label: '已暂停',
+          ),
+          DownloadQueueTaskStatus.failed => (
+            background: colorScheme.errorContainer,
+            foreground: colorScheme.onErrorContainer,
+            label: '失败',
+          ),
+        };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: config.background,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Text(
+          config.label,
+          style: TextStyle(
+            color: config.foreground,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
       ),
     );
   }
@@ -164,7 +215,7 @@ class _QueueGroupRow extends StatelessWidget {
     required this.group,
     required this.hasCachedContent,
     required this.onStopComicTasks,
-    this.onRemoveComic,
+    required this.onRemoveComic,
     this.onRemoveTask,
     this.onRetryTask,
   });
@@ -172,21 +223,13 @@ class _QueueGroupRow extends StatelessWidget {
   final _QueuedComicGroup group;
   final bool hasCachedContent;
   final VoidCallback onStopComicTasks;
-  final VoidCallback? onRemoveComic;
+  final VoidCallback onRemoveComic;
   final VoidCallback? onRemoveTask;
   final VoidCallback? onRetryTask;
 
   @override
   Widget build(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final ChineseConverter converter = ChineseConverter.instance;
-    final String comicTitle = group.task.comicTitle.trim().isEmpty
-        ? '未命名漫画'
-        : group.task.comicTitle;
-    final String rawChapterLabel = group.primaryChapterLabel;
-    final String chapterLabel = rawChapterLabel.trim().isEmpty
-        ? '未命名章节'
-        : rawChapterLabel;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
@@ -208,7 +251,7 @@ class _QueueGroupRow extends StatelessWidget {
               '${group.taskCount}',
               style: TextStyle(
                 color: colorScheme.onPrimaryContainer,
-                fontWeight: FontWeight.w900,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ),
@@ -218,14 +261,14 @@ class _QueueGroupRow extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  converter.convert(comicTitle),
+                  _comicTitle(group.task.comicTitle),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w900),
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  converter.convert(chapterLabel),
+                  _chapterTitle(group.primaryChapterLabel),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -235,7 +278,7 @@ class _QueueGroupRow extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  converter.convert(group.summary),
+                  ChineseConverter.instance.convert(group.summary),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -265,7 +308,7 @@ class _QueueGroupRow extends StatelessWidget {
                       onStopComicTasks();
                       break;
                     case _QueueMenuAction.removeQueueAndCache:
-                      onRemoveComic?.call();
+                      onRemoveComic();
                       break;
                   }
                 },
@@ -285,7 +328,7 @@ class _QueueGroupRow extends StatelessWidget {
                       value: _QueueMenuAction.removeQueue,
                       child: Text('移出队列'),
                     ),
-                    if (hasCachedContent && onRemoveComic != null)
+                    if (hasCachedContent)
                       const PopupMenuItem<_QueueMenuAction>(
                         value: _QueueMenuAction.removeQueueAndCache,
                         child: Text('删除缓存并移出队列'),
@@ -299,4 +342,68 @@ class _QueueGroupRow extends StatelessWidget {
       ),
     );
   }
+}
+
+enum _QueueMenuAction { retry, removeCurrent, removeQueue, removeQueueAndCache }
+
+class _QueuedComicGroup {
+  _QueuedComicGroup(this.task);
+
+  final DownloadQueueTask task;
+  DownloadQueueTask? activeTask;
+  DownloadQueueTask? failedTask;
+  int taskCount = 0;
+  int queuedCount = 0;
+  int failedCount = 0;
+
+  void add(DownloadQueueTask value) {
+    taskCount++;
+    switch (value.status) {
+      case DownloadQueueTaskStatus.queued:
+        queuedCount++;
+      case DownloadQueueTaskStatus.parsing:
+      case DownloadQueueTaskStatus.downloading:
+        activeTask ??= value;
+      case DownloadQueueTaskStatus.failed:
+        failedTask ??= value;
+        failedCount++;
+      case DownloadQueueTaskStatus.paused:
+        break;
+    }
+  }
+
+  DownloadQueueTask? get singleTask => taskCount == 1 ? task : null;
+  DownloadQueueTask get primaryTask => activeTask ?? failedTask ?? task;
+  DownloadQueueTaskStatus get status => primaryTask.status;
+  String get primaryChapterLabel => primaryTask.chapterLabel;
+
+  String get summary {
+    final String progress = activeTask?.progressLabel ?? '';
+    final fragments = <String>[
+      if (progress.trim().isNotEmpty) progress,
+      if (queuedCount > 0) '$queuedCount 话等待中',
+      if (failedCount > 0) '$failedCount 话失败',
+    ];
+    return fragments.isEmpty ? '$taskCount 话待处理' : fragments.join(' · ');
+  }
+}
+
+List<_QueuedComicGroup> _groupQueue(List<DownloadQueueTask> tasks) {
+  final grouped = <String, _QueuedComicGroup>{};
+  for (final task in tasks) {
+    grouped.putIfAbsent(task.comicKey, () => _QueuedComicGroup(task)).add(task);
+  }
+  return grouped.values.toList(growable: false);
+}
+
+Set<String> _cachedComicKeys(List<CachedComicLibraryEntry> comics) {
+  final result = <String>{};
+  for (final CachedComicLibraryEntry entry in comics) {
+    final Uri? uri = Uri.tryParse(entry.comicHref);
+    if (uri == null) {
+      continue;
+    }
+    result.add(Uri(path: uri.path).toString());
+  }
+  return result;
 }

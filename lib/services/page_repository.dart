@@ -4,8 +4,6 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 import 'package:reader/config/app_config.dart';
 import 'package:reader/models/page_models.dart';
-import 'package:reader/services/blocked_content_filter.dart';
-import 'package:reader/services/blocked_content_store.dart';
 import 'package:reader/services/navigation_request_guard.dart';
 import 'package:reader/services/page_cache_store.dart';
 import 'package:reader/services/site_page_source.dart';
@@ -15,9 +13,8 @@ class PageQueryKey {
   const PageQueryKey({required this.routeKey, required this.authScope});
 
   factory PageQueryKey.forUri(Uri uri, {required String authScope}) {
-    final Uri normalizedUri = AppConfig.rewriteToCurrentHost(uri);
     return PageQueryKey(
-      routeKey: AppConfig.routeKeyForUri(normalizedUri),
+      routeKey: AppConfig.routeKeyForUri(uri),
       authScope: authScope,
     );
   }
@@ -69,48 +66,41 @@ class PageRepository {
   PageRepository({
     PageCacheStore? cacheStore,
     required SitePageSource source,
-    BlockedContentStore? blockedContentStore,
     this.memoryCapacity = 48,
   }) : _cacheStore = cacheStore ?? PageCacheStore.instance,
        _source = source,
-       _blockedFilter = BlockedContentFilter(
-         blockedContentStore ?? BlockedContentStore.instance,
-       ),
        assert(memoryCapacity >= 0);
 
   final PageCacheStore _cacheStore;
   final SitePageSource _source;
-  final BlockedContentFilter _blockedFilter;
   final int memoryCapacity;
 
   final LinkedHashMap<PageQueryKey, CachedPageHit> _memoryCache =
       LinkedHashMap<PageQueryKey, CachedPageHit>();
   final Map<PageQueryKey, Future<SitePage>> _inFlightLoads =
       <PageQueryKey, Future<SitePage>>{};
-  final Map<PageQueryKey, Future<void>> _inFlightRevalidations =
-      <PageQueryKey, Future<void>>{};
+  final Map<PageQueryKey, Future<SitePage?>> _inFlightRevalidations =
+      <PageQueryKey, Future<SitePage?>>{};
   int _authenticatedGeneration = 0;
+  int _networkGeneration = 0;
 
   Future<CachedPageHit?> readCached(PageQueryKey key) async {
-    await _blockedFilter.store.ensureInitialized();
     final int generation = _generationFor(key.authScope);
     final CachedPageHit? inMemory = _memoryCache.remove(key);
     if (inMemory != null &&
         _isSupportedCache(inMemory.envelope) &&
         _isCacheablePage(inMemory.page) &&
         !inMemory.envelope.isHardExpired(DateTime.now())) {
-      _memoryCache[key] = inMemory.copyWith(fromMemory: true);
-      return _filteredHit(_memoryCache[key]!);
+      return _memoryCache[key] = inMemory.copyWith(fromMemory: true);
     }
 
     final CachedPageEnvelope? envelope = await _cacheStore.read(
       key.routeKey,
       authScope: key.authScope,
     );
-    if (envelope == null || generation != _generationFor(key.authScope)) {
-      return null;
-    }
-    if (!_isSupportedCache(envelope)) {
+    if (envelope == null ||
+        generation != _generationFor(key.authScope) ||
+        !_isSupportedCache(envelope)) {
       return null;
     }
 
@@ -125,68 +115,63 @@ class PageRepository {
       envelope: envelope,
     );
     _putMemory(hit);
-    return _filteredHit(hit);
+    return hit;
   }
 
   Future<SitePage> loadFresh(
     Uri uri, {
     required String authScope,
     NavigationRequestContext? requestContext,
-  }) async {
+  }) {
     final Uri targetUri = AppConfig.rewriteToCurrentHost(uri);
     final PageQueryKey requestedKey = PageQueryKey.forUri(
       targetUri,
       authScope: authScope,
     );
-    final Future<SitePage>? existing = _inFlightLoads[requestedKey];
-    if (existing != null) {
-      return existing;
-    }
-
-    final Future<SitePage> future = _loadFreshInternal(
-      targetUri,
-      requestedKey: requestedKey,
-      generation: _generationFor(authScope),
-      requestContext: requestContext,
+    return _shareRequest(
+      _inFlightLoads,
+      requestedKey,
+      () => _loadFreshInternal(
+        targetUri,
+        requestedKey: requestedKey,
+        generation: _generationFor(authScope),
+        requestContext: requestContext,
+      ),
     );
-    _inFlightLoads[requestedKey] = future;
-
-    try {
-      return await future;
-    } finally {
-      _inFlightLoads.removeWhere(
-        (key, pending) => key == requestedKey && identical(pending, future),
-      );
-    }
   }
 
-  Future<void> revalidate(
+  Future<SitePage?> revalidate(
     Uri uri, {
     required PageQueryKey key,
     required CachedPageEnvelope envelope,
     NavigationRequestContext? requestContext,
-  }) async {
-    final Future<void>? existing = _inFlightRevalidations[key];
-    if (existing != null) {
-      return existing;
-    }
-
-    final Future<void> future = _revalidateInternal(
-      AppConfig.rewriteToCurrentHost(uri),
-      key: key,
-      envelope: envelope,
-      generation: _generationFor(key.authScope),
-      requestContext: requestContext,
+  }) {
+    return _shareRequest(
+      _inFlightRevalidations,
+      key,
+      () => _revalidateInternal(
+        uri,
+        key: key,
+        envelope: envelope,
+        generation: _generationFor(key.authScope),
+        requestContext: requestContext,
+      ),
     );
-    _inFlightRevalidations[key] = future;
+  }
 
+  Future<Result> _shareRequest<Result>(
+    Map<PageQueryKey, Future<Result>> pending,
+    PageQueryKey key,
+    Future<Result> Function() load,
+  ) async {
+    final existing = pending[key];
+    if (existing != null) return existing;
+    final future = load();
+    pending[key] = future;
     try {
-      await future;
+      return await future;
     } finally {
-      _inFlightRevalidations.removeWhere(
-        (pendingKey, pending) =>
-            pendingKey == key && identical(pending, future),
-      );
+      if (identical(pending[key], future)) unawaited(pending.remove(key));
     }
   }
 
@@ -196,29 +181,18 @@ class PageRepository {
     await _cacheStore.removeAuthenticatedEntries();
   }
 
-  Future<void> writeCachedPage(
-    SitePage page, {
-    required String authScope,
-  }) async {
-    if (!_isCacheablePage(page)) {
-      return;
-    }
-    final int generation = _generationFor(authScope);
-    final Uri pageUri = AppConfig.rewriteToCurrentHost(Uri.parse(page.uri));
-    final PageQueryKey key = PageQueryKey.forUri(pageUri, authScope: authScope);
-    final CachedPageEnvelope envelope = PageCacheStore.buildEnvelope(
-      routeKey: key.routeKey,
-      page: page,
-      authScope: authScope,
-    );
-    await _cacheStore.writeEnvelope(envelope);
-    if (generation == _generationFor(authScope)) {
-      _putMemory(CachedPageHit(key: key, page: page, envelope: envelope));
-    }
+  void discardPendingLoads() {
+    _networkGeneration++;
+    _inFlightLoads.clear();
+    _inFlightRevalidations.clear();
   }
 
+  Future<void> writeCachedPage(SitePage page, {required String authScope}) =>
+      _storePage(page, authScope, _generationFor(authScope));
+
   int _generationFor(String authScope) =>
-      authScope == 'guest' ? 0 : _authenticatedGeneration;
+      _networkGeneration +
+      (authScope == 'guest' ? 0 : _authenticatedGeneration);
 
   void _invalidateWhere(bool Function(PageQueryKey key) matches) {
     _memoryCache.removeWhere((key, _) => matches(key));
@@ -232,7 +206,6 @@ class PageRepository {
     required int generation,
     NavigationRequestContext? requestContext,
   }) async {
-    await _blockedFilter.store.ensureInitialized();
     final SitePage page = await _source.load(
       uri,
       authScope: requestedKey.authScope,
@@ -240,12 +213,30 @@ class PageRepository {
     );
     if (generation != _generationFor(requestedKey.authScope) ||
         !_isCacheablePage(page)) {
-      return _blockedFilter.apply(page);
+      return page;
     }
 
-    final PageQueryKey finalKey = PageQueryKey.forUri(
+    await _storePage(
+      page,
+      requestedKey.authScope,
+      generation,
+      requestedKey: requestedKey,
+    );
+    return page;
+  }
+
+  Future<void> _storePage(
+    SitePage page,
+    String authScope,
+    int generation, {
+    PageQueryKey? requestedKey,
+  }) async {
+    if (!_isCacheablePage(page)) {
+      return;
+    }
+    final finalKey = PageQueryKey.forUri(
       Uri.parse(page.uri),
-      authScope: _authScopeForPage(page, requestedKey.authScope),
+      authScope: _authScopeForPage(page, authScope),
     );
     final CachedPageEnvelope envelope = PageCacheStore.buildEnvelope(
       routeKey: finalKey.routeKey,
@@ -253,8 +244,8 @@ class PageRepository {
       authScope: finalKey.authScope,
     );
     await _cacheStore.writeEnvelope(envelope);
-    if (generation != _generationFor(requestedKey.authScope)) {
-      return _blockedFilter.apply(page);
+    if (generation != _generationFor(authScope)) {
+      return;
     }
 
     final CachedPageHit hit = CachedPageHit(
@@ -263,24 +254,19 @@ class PageRepository {
       envelope: envelope,
     );
     _putMemory(hit);
-    if (finalKey != requestedKey) {
+    if (requestedKey != null && finalKey != requestedKey) {
       _memoryCache.remove(requestedKey);
     }
-    return _blockedFilter.apply(page);
   }
 
-  CachedPageHit _filteredHit(CachedPageHit hit) {
-    return hit.copyWith(page: _blockedFilter.apply(hit.page));
-  }
-
-  Future<void> _revalidateInternal(
+  Future<SitePage?> _revalidateInternal(
     Uri uri, {
     required PageQueryKey key,
     required CachedPageEnvelope envelope,
     required int generation,
     NavigationRequestContext? requestContext,
   }) async {
-    if (_canSkipNetworkRevalidate(uri, envelope: envelope)) {
+    if (renewsWithoutFetch(uri, envelope)) {
       await _cacheStore.refreshValidation(
         key.routeKey,
         authScope: key.authScope,
@@ -288,7 +274,7 @@ class PageRepository {
       if (generation == _generationFor(key.authScope)) {
         _refreshMemoryValidation(key);
       }
-      return;
+      return null;
     }
 
     // Use a single fresh request instead of probe + follow-up fetch.
@@ -298,21 +284,12 @@ class PageRepository {
       requestContext: requestContext,
     );
     if (generation != _generationFor(key.authScope)) {
-      return;
+      return null;
     }
-    final PageQueryKey finalKey = PageQueryKey.forUri(
-      Uri.parse(page.uri),
-      authScope: _authScopeForPage(page, key.authScope),
-    );
-    if (finalKey != key) {
-      _memoryCache.remove(key);
-    }
+    return page;
   }
 
-  bool _canSkipNetworkRevalidate(
-    Uri uri, {
-    required CachedPageEnvelope envelope,
-  }) {
+  bool renewsWithoutFetch(Uri uri, CachedPageEnvelope envelope) {
     // Reader content is effectively immutable after publish; avoid reloading
     // large chapter payloads on soft-expiry and just refresh local validation.
     final Object? rawImageUrls = envelope.payload['imageUrls'];

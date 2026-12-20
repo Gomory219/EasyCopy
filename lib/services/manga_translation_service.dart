@@ -10,13 +10,11 @@ import 'package:reader/config/app_config.dart';
 import 'package:reader/models/app_preferences.dart';
 import 'package:reader/models/manga_translation_result.dart';
 import 'package:reader/models/page_models.dart';
-import 'package:reader/services/desktop_page_extractor.dart';
 import 'package:reader/services/image_cache.dart';
 import 'package:reader/services/local_comic.dart';
 import 'package:reader/services/manga_translation_cache_store.dart';
 import 'package:reader/services/site_html_page_loader.dart';
 import 'package:reader/services/site_session.dart';
-import 'package:reader/utils/platform_capabilities.dart';
 
 class MangaTranslationException implements Exception {
   const MangaTranslationException(this.message);
@@ -721,12 +719,10 @@ class MangaTranslationService {
         trimmed,
         currentUri: currentUri,
       );
-      final SitePage page = PlatformCapabilities.supportsDesktopWebView
-          ? await DesktopPageExtractor.instance.loadPage(targetUri)
-          : await SiteHtmlPageLoader.instance.loadPage(
-              targetUri,
-              authScope: SiteSession.instance.authScope,
-            );
+      final SitePage page = await SiteHtmlPageLoader.instance.loadPage(
+        targetUri,
+        authScope: SiteSession.instance.authScope,
+      );
       return page is ReaderPageData && page.imageUrls.isNotEmpty ? page : null;
     } catch (_) {
       return null;

@@ -65,9 +65,21 @@ class DocumentTreeEntry {
   final bool isDirectory;
   final int size;
 
-  factory DocumentTreeEntry.fromMap(Map<Object?, Object?> map) {
+  factory DocumentTreeEntry.fromMap(
+    Map<Object?, Object?> map, {
+    String rootPrefix = '',
+  }) {
+    final path = ((map['relativePath'] as String?)?.trim() ?? '').replaceAll(
+      r'\',
+      '/',
+    );
+    final relative = rootPrefix.isNotEmpty && path.startsWith('$rootPrefix/')
+        ? path.substring(rootPrefix.length + 1)
+        : path == rootPrefix
+        ? ''
+        : path;
     return DocumentTreeEntry(
-      relativePath: (map['relativePath'] as String?)?.trim() ?? '',
+      relativePath: relative,
       name: (map['name'] as String?)?.trim() ?? '',
       isDirectory: (map['isDirectory'] as bool?) ?? false,
       size: ((map['size'] as num?) ?? 0).round(),
@@ -126,9 +138,6 @@ class AndroidDocumentTreeBridge {
         const <Object?, Object?>{};
     final String operationId =
         (rawArgs['operationId'] as String?)?.trim() ?? '';
-    if (operationId.isEmpty) {
-      return;
-    }
     final DocumentTreeProgressCallback? callback =
         _progressCallbacks[operationId];
     if (callback == null) {
@@ -192,29 +201,13 @@ class AndroidDocumentTreeBridge {
     bool verifyOnly = false,
     String relativePath = '',
     DocumentTreeProgressCallback? onProgress,
-  }) async {
-    final String? operationId = onProgress == null
-        ? null
-        : _allocateOperationId();
-    if (operationId != null) {
-      _progressCallbacks[operationId] = onProgress!;
-    }
-    try {
-      await _methodChannel
-          .invokeMethod<void>('importDirectoryFromPath', <String, Object?>{
-            'treeUri': treeUri,
-            'sourcePath': sourcePath,
-            'relativePaths': relativePaths,
-            'verifyOnly': verifyOnly,
-            'relativePath': relativePath,
-            if (operationId != null) 'operationId': operationId,
-          });
-    } finally {
-      if (operationId != null) {
-        _progressCallbacks.remove(operationId);
-      }
-    }
-  }
+  }) => _invokeTransfer('importDirectoryFromPath', onProgress, {
+    'treeUri': treeUri,
+    'sourcePath': sourcePath,
+    'relativePaths': relativePaths,
+    'verifyOnly': verifyOnly,
+    'relativePath': relativePath,
+  });
 
   Future<void> exportDirectoryToPath({
     required String treeUri,
@@ -223,29 +216,13 @@ class AndroidDocumentTreeBridge {
     bool verifyOnly = false,
     String relativePath = '',
     DocumentTreeProgressCallback? onProgress,
-  }) async {
-    final String? operationId = onProgress == null
-        ? null
-        : _allocateOperationId();
-    if (operationId != null) {
-      _progressCallbacks[operationId] = onProgress!;
-    }
-    try {
-      await _methodChannel
-          .invokeMethod<void>('exportDirectoryToPath', <String, Object?>{
-            'treeUri': treeUri,
-            'destinationPath': destinationPath,
-            'relativePaths': relativePaths,
-            'verifyOnly': verifyOnly,
-            'relativePath': relativePath,
-            if (operationId != null) 'operationId': operationId,
-          });
-    } finally {
-      if (operationId != null) {
-        _progressCallbacks.remove(operationId);
-      }
-    }
-  }
+  }) => _invokeTransfer('exportDirectoryToPath', onProgress, {
+    'treeUri': treeUri,
+    'destinationPath': destinationPath,
+    'relativePaths': relativePaths,
+    'verifyOnly': verifyOnly,
+    'relativePath': relativePath,
+  });
 
   Future<void> copyDirectoryToTree({
     required String sourceTreeUri,
@@ -255,24 +232,28 @@ class AndroidDocumentTreeBridge {
     String sourceRelativePath = '',
     String targetRelativePath = '',
     DocumentTreeProgressCallback? onProgress,
-  }) async {
-    final String? operationId = onProgress == null
-        ? null
-        : _allocateOperationId();
-    if (operationId != null) {
-      _progressCallbacks[operationId] = onProgress!;
+  }) => _invokeTransfer('copyDirectoryToTree', onProgress, {
+    'sourceTreeUri': sourceTreeUri,
+    'targetTreeUri': targetTreeUri,
+    'relativePaths': relativePaths,
+    'verifyOnly': verifyOnly,
+    'sourceRelativePath': sourceRelativePath,
+    'targetRelativePath': targetRelativePath,
+  });
+
+  Future<void> _invokeTransfer(
+    String method,
+    DocumentTreeProgressCallback? onProgress,
+    Map<String, Object?> arguments,
+  ) async {
+    String? operationId;
+    if (onProgress != null) {
+      operationId = _allocateOperationId();
+      arguments['operationId'] = operationId;
+      _progressCallbacks[operationId] = onProgress;
     }
     try {
-      await _methodChannel
-          .invokeMethod<void>('copyDirectoryToTree', <String, Object?>{
-            'sourceTreeUri': sourceTreeUri,
-            'targetTreeUri': targetTreeUri,
-            'relativePaths': relativePaths,
-            'verifyOnly': verifyOnly,
-            'sourceRelativePath': sourceRelativePath,
-            'targetRelativePath': targetRelativePath,
-            if (operationId != null) 'operationId': operationId,
-          });
+      await _methodChannel.invokeMethod<void>(method, arguments);
     } finally {
       if (operationId != null) {
         _progressCallbacks.remove(operationId);
@@ -322,10 +303,21 @@ class AndroidDocumentTreeBridge {
     return rawBytes ?? Uint8List(0);
   }
 
+  Future<void> stageFile({
+    required String treeUri,
+    required String relativePath,
+    required String destinationPath,
+  }) => _methodChannel.invokeMethod<void>('stageFile', {
+    'treeUri': treeUri,
+    'relativePath': relativePath,
+    'destinationPath': destinationPath,
+  });
+
   Future<List<DocumentTreeEntry>> listEntries({
     required String treeUri,
     String relativePath = '',
     bool recursive = false,
+    String rootPrefix = '',
   }) async {
     final List<Object?> rawEntries =
         await _methodChannel.invokeListMethod<Object?>(
@@ -339,7 +331,8 @@ class AndroidDocumentTreeBridge {
         const <Object?>[];
     return rawEntries
         .whereType<Map<Object?, Object?>>()
-        .map(DocumentTreeEntry.fromMap)
+        .map((row) => DocumentTreeEntry.fromMap(row, rootPrefix: rootPrefix))
+        .where((entry) => entry.relativePath.isNotEmpty)
         .toList(growable: false);
   }
 
@@ -357,26 +350,10 @@ class AndroidDocumentTreeBridge {
   Future<bool> deletePath({
     required String treeUri,
     required String relativePath,
-    DocumentTreeProgressCallback? onProgress,
-  }) async {
-    final String? operationId = onProgress == null
-        ? null
-        : _allocateOperationId();
-    if (operationId != null) {
-      _progressCallbacks[operationId] = onProgress!;
-    }
-    try {
-      return await _methodChannel
-              .invokeMethod<bool>('deletePath', <String, Object?>{
-                'treeUri': treeUri,
-                'relativePath': relativePath,
-                if (operationId != null) 'operationId': operationId,
-              }) ??
-          false;
-    } finally {
-      if (operationId != null) {
-        _progressCallbacks.remove(operationId);
-      }
-    }
-  }
+  }) async =>
+      await _methodChannel.invokeMethod<bool>('deletePath', {
+        'treeUri': treeUri,
+        'relativePath': relativePath,
+      }) ??
+      false;
 }

@@ -6,7 +6,6 @@ import 'package:reader/models/app_preferences.dart';
 import 'package:reader/models/chapter_comment.dart';
 import 'package:reader/models/page_models.dart';
 import 'package:reader/reader/internal/reader_book_layout.dart';
-import 'package:reader/reader/internal/reader_environment.dart';
 import 'package:reader/reader/internal/reader_restore_target.dart';
 import 'package:reader/reader/reader_controller/chapter_boundary.dart';
 import 'package:reader/reader/reader_controller/comments.dart';
@@ -26,14 +25,7 @@ const double _pagedTriggerDistance = 152;
 const double _readerScrollProgressStep = 96;
 const double _readerPagedProgressStep = 48;
 
-typedef ReaderChapterNavigationCallback =
-    Future<void> Function(
-      String href, {
-      String prevHref,
-      String nextHref,
-      String catalogHref,
-      bool openAtEnd,
-    });
+typedef ReaderChapterNavigationCallback = ReaderBoundaryNavigationCallback;
 
 String readerChapterIdForPage(ReaderPageData page) {
   if (isLocalComic(page.uri)) return '';
@@ -73,7 +65,7 @@ class ReaderController extends ChangeNotifier {
     );
     _zoom = ReaderZoomController();
     _chapterBoundary = ReaderChapterBoundaryController(
-      triggerDistance: () => _nextChapterTriggerDistance,
+      triggerDistance: () => chapterTriggerDistance,
       readingDirection: () => preferences.readingDirection,
       isZoomLocked: () => isZoomGestureLocked,
       flushProgress: flushProgressPersistence,
@@ -116,6 +108,7 @@ class ReaderController extends ChangeNotifier {
   final GlobalKey commentTailKey = GlobalKey();
   final Map<int, ScrollController> _pagedScrollControllers =
       <int, ScrollController>{};
+  final Map<int, double> _detachedPageOffsets = {};
   final Map<int, GlobalKey> _imageItemKeys = <int, GlobalKey>{};
   final Map<String, double> _imageAspectRatios = <String, double>{};
   List<BookSpread> _bookPages = const <BookSpread>[BookSpread(0, 0)];
@@ -134,13 +127,12 @@ class ReaderController extends ChangeNotifier {
   bool _disposed = false;
 
   ReaderPageData? _page;
+  late ReaderPrefetchIndex _prefetchIndex;
   int _currentPageIndex = 0;
   int _visibleImageIndex = 0;
   ReaderPosition? _lastPersistedPosition;
   ReaderPosition? _lastScheduledProgressPosition;
-  AppliedReaderEnvironment? _appliedEnvironment;
   ReaderPreferences? _lastObservedPreferences;
-  bool _presentationSyncScheduled = false;
   bool _visibleIndexUpdateQueued = false;
   bool _wide = false;
   DeferredViewportTicket? _positionTicket;
@@ -148,7 +140,7 @@ class ReaderController extends ChangeNotifier {
   bool _isSettingsOpen = false;
   bool _isChapterControlsVisible = false;
   bool _isCommentTailVisible = false;
-  int? _batteryLevel;
+  final ValueNotifier<int?> batteryLevel = ValueNotifier(null);
 
   ReaderPageData? get page => _page;
 
@@ -169,6 +161,7 @@ class ReaderController extends ChangeNotifier {
     final ReaderPageData? page = _page;
     if (!preferences.bookMode || page == null || _loadingPosition) {
       _wide = wide;
+      if (page != null && isBook) _updateBookPages();
       return;
     }
     final ReaderRestoreTarget? target = captureCurrentRestoreTarget(
@@ -178,11 +171,7 @@ class ReaderController extends ChangeNotifier {
     _wide = wide;
     final DeferredViewportTicket ticket = restoreCoordinator.beginRequest();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_disposed ||
-          _page?.uri != page.uri ||
-          !restoreCoordinator.isActive(ticket)) {
-        return;
-      }
+      if (!_isActiveRestore(ticket, pageUri: page.uri)) return;
       _handlePageLoaded(
         page,
         previousUri: page.uri,
@@ -226,7 +215,7 @@ class ReaderController extends ChangeNotifier {
 
   bool get nextChapterPullReady => _chapterBoundary.nextReady;
 
-  double get _nextChapterTriggerDistance =>
+  double get chapterTriggerDistance =>
       isPaged ? _pagedTriggerDistance : _pullTriggerDistance;
 
   List<ChapterComment> get chapterComments => _comments.items;
@@ -239,16 +228,26 @@ class ReaderController extends ChangeNotifier {
 
   bool get isCommentSubmitting => _comments.isSubmitting;
 
-  int? get batteryLevel => _batteryLevel;
-
   Map<String, double> get imageAspectRatios => _imageAspectRatios;
 
   List<BookSpread> get bookPages => _bookPages;
 
-  int bookIndexFor(int image) =>
-      _bookPages.lastIndexWhere((BookSpread p) => p.start <= image);
+  int bookIndexFor(int image) {
+    int low = 0;
+    int high = _bookPages.length;
+    while (low < high) {
+      final mid = (low + high) ~/ 2;
+      if (_bookPages[mid].start <= image) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low - 1;
+  }
 
   void _updateBookPages() {
+    if (!isBook) return;
     if (_bookTurning) {
       _bookLayoutDirty = true;
       return;
@@ -281,20 +280,45 @@ class ReaderController extends ChangeNotifier {
 
   ScrollController pagedScrollControllerFor(int pageIndex) {
     return _pagedScrollControllers.putIfAbsent(pageIndex, () {
-      final ScrollController controller = ScrollController();
+      late final ScrollController controller;
+      controller = ScrollController(
+        initialScrollOffset: _detachedPageOffsets.remove(pageIndex) ?? 0,
+        keepScrollOffset: false,
+        onDetach: (position) {
+          if (!identical(_pagedScrollControllers[pageIndex], controller)) {
+            return;
+          }
+          if (position.hasPixels) {
+            _detachedPageOffsets[pageIndex] = position.pixels;
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (identical(_pagedScrollControllers[pageIndex], controller) &&
+                !controller.hasClients) {
+              _pagedScrollControllers.remove(pageIndex);
+              controller.dispose();
+            }
+          });
+        },
+      );
       controller.addListener(() => _handlePagedInnerScroll(pageIndex));
       return controller;
     });
+  }
+
+  double _pagedOffsetFor(int pageIndex) {
+    final controller = _pagedScrollControllers[pageIndex];
+    if (controller != null && controller.hasClients) return controller.offset;
+    return _detachedPageOffsets[pageIndex] ??
+        controller?.initialScrollOffset ??
+        0;
   }
 
   GlobalKey imageItemKeyFor(int index) {
     return _imageItemKeys.putIfAbsent(index, GlobalKey.new);
   }
 
-  bool shouldShowCommentTailPage(ReaderPageData page) {
-    return preferences.showChapterComments &&
-        readerChapterIdForPage(page).isNotEmpty;
-  }
+  bool shouldShowCommentTailPage(ReaderPageData page) =>
+      _comments.shouldShowTailPage(page);
 
   int readerPagedPageCount(ReaderPageData page) {
     return page.imageUrls.length + (shouldShowCommentTailPage(page) ? 1 : 0);
@@ -308,13 +332,10 @@ class ReaderController extends ChangeNotifier {
     if (book || preferences.isPaged) {
       final int maxPageIndex = math.max(0, readerPagedPageCount(page) - 1);
       final int pageIndex = _currentPageIndex.clamp(0, maxPageIndex);
-      final ScrollController? controller = _pagedScrollControllers[pageIndex];
       return ReaderRestoreTarget(
         position: ReaderPosition.paged(
           pageIndex: pageIndex,
-          pageOffset: !book && controller != null && controller.hasClients
-              ? controller.offset
-              : 0,
+          pageOffset: book ? 0 : _pagedOffsetFor(pageIndex),
         ),
         visibleImageIndex: page.imageUrls.isEmpty
             ? null
@@ -336,21 +357,27 @@ class ReaderController extends ChangeNotifier {
 
   void attachPlatformSubscriptions() {
     if (platformBridge.isAndroidSupported) {
-      _batterySubscription = platformBridge.batteryStream.listen((int level) {
-        if (_disposed || _batteryLevel == level) {
-          return;
-        }
-        _batteryLevel = level;
-        notifyListeners();
-      });
+      _syncBatterySubscription();
       _volumeKeySubscription = platformBridge.volumeKeyEventStream.listen(
         _handleVolumeKeyAction,
       );
     }
     scrollController.addListener(_handleScroll);
-    commentScrollController.addListener(_handleCommentScroll);
+    commentScrollController.addListener(_comments.handleScroll);
     preferencesController.addListener(_handlePreferencesChanged);
-    _lastObservedPreferences = preferencesController.readerPreferences;
+    _syncReaderControls(preferences);
+  }
+
+  void _syncBatterySubscription() {
+    if (!platformBridge.isAndroidSupported) return;
+    if (preferences.showBattery) {
+      _batterySubscription ??= platformBridge.batteryStream.listen((level) {
+        if (!_disposed) batteryLevel.value = level;
+      });
+    } else {
+      _batterySubscription?.cancel();
+      _batterySubscription = null;
+    }
   }
 
   void setPage(
@@ -360,6 +387,10 @@ class ReaderController extends ChangeNotifier {
     ReaderRestoreTarget? preferredRestoreTarget,
     bool openAtEnd = false,
   }) {
+    if (!identical(_page?.imageUrls, page.imageUrls)) {
+      _prefetchIndex = ReaderPrefetchIndex(page.imageUrls);
+      if (_prefetchIndex.isEmpty) AppImageCaches.clearReaderPrefetchWindow();
+    }
     _page = page;
     _handlePageLoaded(
       page,
@@ -378,16 +409,23 @@ class ReaderController extends ChangeNotifier {
     await _persistCurrentProgress();
   }
 
-  Future<void> restoreDefaultEnvironment() async {
-    await platformBridge.restoreDefaultPresentation();
-    await platformBridge.setKeepScreenOn(false);
-    await platformBridge.setVolumePagingEnabled(false);
-    _appliedEnvironment = const AppliedReaderEnvironment.standard();
+  void _syncReaderControls(ReaderPreferences? next) {
+    final previous = _lastObservedPreferences;
+    _lastObservedPreferences = next;
+    final keepScreenOn = next?.keepScreenOn ?? false;
+    final volumePaging = next?.useVolumeKeysForPaging ?? false;
+    if ((previous?.keepScreenOn ?? false) != keepScreenOn) {
+      unawaited(platformBridge.setKeepScreenOn(keepScreenOn));
+    }
+    if ((previous?.useVolumeKeysForPaging ?? false) != volumePaging) {
+      unawaited(platformBridge.setVolumePagingEnabled(volumePaging));
+    }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _syncReaderControls(null);
     AppImageCaches.clearReaderPrefetchWindow();
     _progressDebounce?.cancel();
     _autoTurnTimer?.cancel();
@@ -395,7 +433,7 @@ class ReaderController extends ChangeNotifier {
     _volumeKeySubscription?.cancel();
     preferencesController.removeListener(_handlePreferencesChanged);
     scrollController.removeListener(_handleScroll);
-    commentScrollController.removeListener(_handleCommentScroll);
+    commentScrollController.removeListener(_comments.handleScroll);
     final List<ScrollController> pagedControllers = _pagedScrollControllers
         .values
         .toList(growable: false);
@@ -407,6 +445,7 @@ class ReaderController extends ChangeNotifier {
     scrollController.dispose();
     _comments.dispose();
     _gestureFrame.dispose();
+    batteryLevel.dispose();
     super.dispose();
   }
 
@@ -425,7 +464,7 @@ class ReaderController extends ChangeNotifier {
   void setSettingsSheetOpen(bool open) {
     if (_isSettingsOpen == open) return;
     _isSettingsOpen = open;
-    _scheduleReaderPresentationSync();
+    _restartAutoTurn();
     notifyListeners();
   }
 
@@ -442,67 +481,43 @@ class ReaderController extends ChangeNotifier {
         : readerPagedPageCount(_page!);
   }
 
-  Future<void> stepForward() async {
+  Future<void> stepForward() => _step(1);
+
+  Future<void> stepBackward() => _step(-1);
+
+  Future<void> _step(int direction) async {
     if (isZoomGestureLocked) return;
-    restoreCoordinator.noteUserInteraction();
-    if (isPaged) {
-      final ReaderPageData? page = _page;
-      if (page == null) return;
-      final int totalPageCount = readerPagedPageCount(page);
-      final int nextPageIndex = _stepIndex(1);
-      if (nextPageIndex >= totalPageCount) {
-        if (page.nextHref.trim().isNotEmpty) {
-          await triggerNextChapter(page);
-        } else {
-          onShowMessage('已经是最后一话');
-        }
-        return;
-      }
-      await animateToPage(nextPageIndex);
+    noteUserInteraction();
+    if (!isPaged) {
+      await _scrollViewport(direction, const Duration(milliseconds: 220));
       return;
     }
-    if (!scrollController.hasClients) return;
-    final double viewportExtent = scrollController.position.viewportDimension;
-    final double maxExtent = scrollController.position.maxScrollExtent;
-    final double nextOffset = (scrollController.offset + viewportExtent)
-        .clamp(0, maxExtent)
-        .toDouble();
-    if ((nextOffset - scrollController.offset).abs() < 1) return;
-    await scrollController.animateTo(
-      nextOffset,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-    );
-    _restartAutoTurn();
+    final ReaderPageData? page = _page;
+    if (page == null) return;
+    final int index = _stepIndex(direction);
+    final bool forward = direction > 0;
+    if (forward ? index < readerPagedPageCount(page) : index >= 0) {
+      await animateToPage(index);
+    } else if ((forward ? page.nextHref : page.prevHref).trim().isEmpty) {
+      onShowMessage(forward ? '已经是最后一话' : '已经是第一话');
+    } else if (forward) {
+      await triggerNextChapter(page);
+    } else {
+      await triggerPreviousChapter(page);
+    }
   }
 
-  Future<void> stepBackward() async {
-    if (isZoomGestureLocked) return;
-    restoreCoordinator.noteUserInteraction();
-    if (isPaged) {
-      if (_page == null) return;
-      final int previousPageIndex = _stepIndex(-1);
-      if (previousPageIndex < 0) {
-        final ReaderPageData? page = _page;
-        if (page != null && page.prevHref.trim().isNotEmpty) {
-          await triggerPreviousChapter(page);
-        } else {
-          onShowMessage('已经是第一话');
-        }
-        return;
-      }
-      await animateToPage(previousPageIndex);
-      return;
-    }
+  Future<void> _scrollViewport(int direction, Duration duration) async {
     if (!scrollController.hasClients) return;
-    final double viewportExtent = scrollController.position.viewportDimension;
-    final double previousOffset = (scrollController.offset - viewportExtent)
-        .clamp(0, scrollController.position.maxScrollExtent)
+    final ScrollPosition position = scrollController.position;
+    final double delta = position.viewportDimension * direction;
+    final double target = (position.pixels + delta)
+        .clamp(0, position.maxScrollExtent)
         .toDouble();
-    if ((previousOffset - scrollController.offset).abs() < 1) return;
+    if ((target - position.pixels).abs() < 1) return;
     await scrollController.animateTo(
-      previousOffset,
-      duration: const Duration(milliseconds: 220),
+      target,
+      duration: duration,
       curve: Curves.easeOutCubic,
     );
     _restartAutoTurn();
@@ -598,55 +613,11 @@ class ReaderController extends ChangeNotifier {
     _restartAutoTurn();
   }
 
-  void _scheduleReaderPresentationSync() {
-    if (_presentationSyncScheduled) return;
-    _presentationSyncScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _presentationSyncScheduled = false;
-      if (_disposed) return;
-      unawaited(_applyEnvironment(_page));
-    });
-  }
-
-  Future<void> _applyEnvironment(ReaderPageData? page) async {
-    final AppliedReaderEnvironment nextEnvironment = page == null
-        ? const AppliedReaderEnvironment.standard()
-        : AppliedReaderEnvironment.reader(
-            orientation: preferences.screenOrientation,
-            fullscreen: preferences.fullscreen,
-            keepScreenOn: preferences.keepScreenOn,
-            volumePagingEnabled:
-                platformBridge.isAndroidSupported &&
-                preferences.useVolumeKeysForPaging,
-          );
-    if (_appliedEnvironment != nextEnvironment) {
-      if (page == null) {
-        await restoreDefaultEnvironment();
-      } else {
-        await platformBridge.applyReaderPresentation(
-          orientation: nextEnvironment.orientation,
-          fullscreen: nextEnvironment.fullscreen,
-        );
-        await platformBridge.setKeepScreenOn(nextEnvironment.keepScreenOn);
-        await platformBridge.setVolumePagingEnabled(
-          nextEnvironment.volumePagingEnabled,
-        );
-        _appliedEnvironment = nextEnvironment;
-      }
-    }
-
-    if (page == null) {
-      _autoTurnTimer?.cancel();
-      _autoTurnTimer = null;
-      return;
-    }
-    _restartAutoTurn();
-  }
-
   void _restartAutoTurn() {
     _autoTurnTimer?.cancel();
     final ReaderPageData? page = _page;
-    if (page == null ||
+    if (_disposed ||
+        page == null ||
         preferences.autoPageTurnSeconds <= 0 ||
         _isSettingsOpen ||
         isZoomGestureLocked) {
@@ -663,20 +634,7 @@ class ReaderController extends ChangeNotifier {
           await animateToPage(nextPageIndex);
           return;
         }
-        if (!scrollController.hasClients) return;
-        final double maxExtent = scrollController.position.maxScrollExtent;
-        final double viewportExtent =
-            scrollController.position.viewportDimension;
-        final double nextOffset = (scrollController.offset + viewportExtent)
-            .clamp(0, maxExtent)
-            .toDouble();
-        if ((nextOffset - scrollController.offset).abs() < 1) return;
-        await scrollController.animateTo(
-          nextOffset,
-          duration: const Duration(milliseconds: 260),
-          curve: Curves.easeOutCubic,
-        );
-        _restartAutoTurn();
+        await _scrollViewport(1, const Duration(milliseconds: 260));
       },
     );
   }
@@ -688,9 +646,10 @@ class ReaderController extends ChangeNotifier {
     ReaderRestoreTarget? preferredRestoreTarget,
     bool openAtEnd = false,
   }) {
-    unawaited(_markChapterVisited(page));
     final bool changedPage = previousUri != page.uri;
-    if (changedPage || forceRestore) {
+    final bool restore = changedPage || forceRestore;
+    if (changedPage) unawaited(_markChapterVisited(page));
+    if (restore) {
       _chapterBoundary.reset();
       _resetZoomState();
     }
@@ -702,6 +661,7 @@ class ReaderController extends ChangeNotifier {
       _isChapterControlsVisible = false;
       _isCommentTailVisible = false;
       _disposePagedScrollControllers();
+      _detachedPageOffsets.clear();
       _imageItemKeys.clear();
       _imageAspectRatios.clear();
       _bookTurning = false;
@@ -712,12 +672,11 @@ class ReaderController extends ChangeNotifier {
     }
     _updateBookPages();
     _comments.prepare(page, resetForNewChapter: changedPage);
-    _scheduleReaderPresentationSync();
-    if (changedPage || forceRestore) {
+    _restartAutoTurn();
+    if (restore) {
       unawaited(
         _restorePosition(
           page,
-          resetControllers: changedPage || forceRestore,
           preferredRestoreTarget: preferredRestoreTarget,
           openAtEnd: openAtEnd,
         ),
@@ -731,8 +690,9 @@ class ReaderController extends ChangeNotifier {
     ReaderPageData page,
     int currentImageIndex,
   ) {
+    if (_prefetchIndex.isEmpty) return;
     AppImageCaches.replaceReaderPrefetchWindow(
-      readerPrefetchUrlsAfter(page.imageUrls, currentIndex: currentImageIndex),
+      _prefetchIndex.after(currentImageIndex),
       referer: page.uri,
     );
   }
@@ -747,13 +707,11 @@ class ReaderController extends ChangeNotifier {
 
   Future<void> _restorePosition(
     ReaderPageData page, {
-    required bool resetControllers,
     ReaderRestoreTarget? preferredRestoreTarget,
     bool openAtEnd = false,
   }) async {
     final DeferredViewportTicket ticket = restoreCoordinator.beginRequest();
-    final bool restoreAtEnd =
-        openAtEnd && resetControllers && preferredRestoreTarget == null;
+    final bool restoreAtEnd = openAtEnd && preferredRestoreTarget == null;
     ReaderPosition? savedPosition;
     if (preferredRestoreTarget == null) {
       _positionTicket = ticket;
@@ -766,39 +724,25 @@ class ReaderController extends ChangeNotifier {
         if (identical(_positionTicket, ticket)) _positionTicket = null;
       }
     }
-    if (_disposed ||
-        _page?.uri != page.uri ||
-        !restoreCoordinator.isActive(ticket)) {
-      return;
-    }
+    if (!_isActiveRestore(ticket, pageUri: page.uri)) return;
 
     final ReaderRestoreTarget restoreTarget =
         preferredRestoreTarget ?? ReaderRestoreTarget(position: savedPosition);
+    final ReaderPosition? position = restoreTarget.position;
+    final int? restoreImageIndex = restoreAtEnd
+        ? (page.imageUrls.isEmpty ? null : page.imageUrls.length - 1)
+        : restoreTarget.imageIndexFor(page);
 
     if (isPaged) {
       final int maxPageIndex = math.max(0, readerPagedPageCount(page) - 1);
-      final int? preferredImageIndex = restoreTarget.imageIndexFor(page);
-      final ReaderPosition? sourcePosition =
-          restoreTarget.position ?? savedPosition;
-      final int pageIndex = restoreAtEnd
-          ? (page.imageUrls.isEmpty ? 0 : page.imageUrls.length - 1).clamp(
-              0,
-              maxPageIndex,
-            )
-          : (sourcePosition?.isPaged == true
-                ? sourcePosition!.pageIndex.clamp(0, maxPageIndex)
-                : (preferredImageIndex ?? 0));
-      final double? pageOffset = isBook
-          ? 0
-          : restoreAtEnd
-          ? null
-          : (sourcePosition?.isPaged == true
-                ? sourcePosition!.pageOffset
-                : null);
-      if (resetControllers) {
-        _disposePagedScrollControllers();
-        if (!isBook) _replacePageController(initialPage: pageIndex);
-      }
+      final ReaderPosition? paged = !restoreAtEnd && position?.isPaged == true
+          ? position
+          : null;
+      final int pageIndex =
+          paged?.pageIndex.clamp(0, maxPageIndex) ?? restoreImageIndex ?? 0;
+      final double? pageOffset = isBook ? 0 : paged?.pageOffset;
+      _disposePagedScrollControllers();
+      if (!isBook) _replacePageController(initialPage: pageIndex);
       _lastPersistedPosition = ReaderPosition.paged(
         pageIndex: pageIndex,
         pageOffset: pageOffset ?? 0,
@@ -826,13 +770,8 @@ class ReaderController extends ChangeNotifier {
       return;
     }
 
-    final int? restoreImageIndex = restoreAtEnd
-        ? (page.imageUrls.isEmpty ? null : page.imageUrls.length - 1)
-        : restoreTarget.imageIndexFor(page);
-    final ReaderPosition? sourcePosition =
-        restoreTarget.position ?? savedPosition;
-    final double? savedOffset = sourcePosition?.isScroll == true
-        ? sourcePosition!.offset
+    final double? savedOffset = position != null && position.isScroll
+        ? position.offset
         : null;
     _lastPersistedPosition = savedOffset == null
         ? null
@@ -863,23 +802,23 @@ class ReaderController extends ChangeNotifier {
   bool _isActiveRestore(
     DeferredViewportTicket ticket, {
     required String pageUri,
-    required bool isPaged,
+    bool? isPaged,
   }) {
     return !_disposed &&
         restoreCoordinator.isActive(ticket) &&
-        _page != null &&
-        _page!.uri == pageUri &&
-        this.isPaged == isPaged;
+        _page?.uri == pageUri &&
+        (isPaged == null || this.isPaged == isPaged);
   }
 
   void _jumpToOffset(
     String pageUri,
-    double? offset, {
+    double offset, {
     required int attempts,
     required DeferredViewportTicket ticket,
   }) {
     if (!_isActiveRestore(ticket, pageUri: pageUri, isPaged: false)) return;
-    if (!scrollController.hasClients) {
+    if (!scrollController.hasClients ||
+        (attempts > 0 && offset > scrollController.position.maxScrollExtent)) {
       if (attempts > 0) {
         Future<void>.delayed(
           const Duration(milliseconds: 250),
@@ -893,26 +832,9 @@ class ReaderController extends ChangeNotifier {
       }
       return;
     }
-    final double maxExtent = scrollController.position.maxScrollExtent;
-    final double targetOffset =
-        offset ??
-        (preferences.openingPosition == ReaderOpeningPosition.center
-            ? (scrollController.position.viewportDimension * 0.5)
-            : 0);
-    if (targetOffset > maxExtent && attempts > 0) {
-      Future<void>.delayed(
-        const Duration(milliseconds: 250),
-        () => _jumpToOffset(
-          pageUri,
-          targetOffset,
-          attempts: attempts - 1,
-          ticket: ticket,
-        ),
-      );
-      return;
-    }
-    final double clampedOffset = targetOffset.clamp(0, maxExtent).toDouble();
-    scrollController.jumpTo(clampedOffset);
+    scrollController.jumpTo(
+      offset.clamp(0, scrollController.position.maxScrollExtent).toDouble(),
+    );
   }
 
   void _jumpToImageIndex(
@@ -1146,6 +1068,7 @@ class ReaderController extends ChangeNotifier {
         viewportTop + (viewportRenderObject.size.height / 2);
     int bestIndex = _visibleImageIndex;
     double bestDistance = double.infinity;
+    _imageItemKeys.removeWhere((index, key) => key.currentContext == null);
     for (final MapEntry<int, GlobalKey> entry in _imageItemKeys.entries) {
       final BuildContext? itemContext = entry.value.currentContext;
       if (itemContext == null) continue;
@@ -1188,9 +1111,10 @@ class ReaderController extends ChangeNotifier {
     if (_imageAspectRatios[imageUrl] == aspectRatio) return;
     final bool wasWide = isBookWide(_imageAspectRatios[imageUrl]);
     _imageAspectRatios[imageUrl] = aspectRatio;
-    if (wasWide != isBookWide(aspectRatio)) _updateBookPages();
-    if (_bookTurning && isBook) return;
-    if (!_disposed) notifyListeners();
+    if (isBook && wasWide != isBookWide(aspectRatio)) {
+      _updateBookPages();
+      if (!_bookTurning && !_disposed) notifyListeners();
+    }
   }
 
   void handlePinchZoomStart() {
@@ -1262,10 +1186,6 @@ class ReaderController extends ChangeNotifier {
 
   Future<void> submitComment(ReaderPageData page) {
     return _comments.submit(page);
-  }
-
-  void _handleCommentScroll() {
-    _comments.handleScroll();
   }
 
   void _resetZoomState() {
@@ -1345,31 +1265,16 @@ class ReaderController extends ChangeNotifier {
   Future<void> _persistCurrentProgress() async {
     final ReaderPageData? page = _page;
     if (page == null) return;
+    final ReaderPosition position;
     if (isPaged) {
-      final ScrollController? pageScrollController =
-          _pagedScrollControllers[_currentPageIndex];
-      final ReaderPosition position = ReaderPosition.paged(
+      position = ReaderPosition.paged(
         pageIndex: _currentPageIndex,
-        pageOffset:
-            !isBook &&
-                pageScrollController != null &&
-                pageScrollController.hasClients
-            ? pageScrollController.offset
-            : 0,
+        pageOffset: isBook ? 0 : _pagedOffsetFor(_currentPageIndex),
       );
-      _lastPersistedPosition = position;
-      _lastScheduledProgressPosition = position;
-      await progressStore.writePosition(
-        position,
-        catalogHref: page.catalogHref,
-        chapterHref: page.uri,
-      );
-      return;
+    } else {
+      if (!scrollController.hasClients) return;
+      position = ReaderPosition.scroll(offset: scrollController.offset);
     }
-    if (!scrollController.hasClients) return;
-    final ReaderPosition position = ReaderPosition.scroll(
-      offset: scrollController.offset,
-    );
     _lastPersistedPosition = position;
     _lastScheduledProgressPosition = position;
     await progressStore.writePosition(
@@ -1383,20 +1288,14 @@ class ReaderController extends ChangeNotifier {
     final ReaderPreferences previousPreferences =
         _lastObservedPreferences ?? preferences;
     final ReaderPreferences nextPreferences = preferences;
-    _lastObservedPreferences = nextPreferences;
-    if (_disposed) return;
+    if (_disposed || identical(previousPreferences, nextPreferences)) return;
+    _syncReaderControls(nextPreferences);
+    if (previousPreferences.showBattery != nextPreferences.showBattery) {
+      _syncBatterySubscription();
+    }
 
     final ReaderPageData? page = _page;
     final bool loading = _loadingPosition;
-    final ReaderRestoreTarget? readerRestoreTarget = page != null && !loading
-        ? captureCurrentRestoreTarget(page, preferences: previousPreferences)
-        : null;
-    if (previousPreferences.showChapterComments !=
-        nextPreferences.showChapterComments) {
-      _updateBookPages();
-    }
-    notifyListeners();
-
     final bool requiresReaderRestore =
         previousPreferences.bookMode != nextPreferences.bookMode ||
         previousPreferences.readingDirection !=
@@ -1406,6 +1305,11 @@ class ReaderController extends ChangeNotifier {
             nextPreferences.openingPosition ||
         previousPreferences.showChapterComments !=
             nextPreferences.showChapterComments;
+    final readerRestoreTarget =
+        requiresReaderRestore && page != null && !loading
+        ? captureCurrentRestoreTarget(page, preferences: previousPreferences)
+        : null;
+    notifyListeners();
     if (requiresReaderRestore && page != null && !loading) {
       _handlePageLoaded(
         page,
@@ -1415,7 +1319,10 @@ class ReaderController extends ChangeNotifier {
       );
       return;
     }
-    _scheduleReaderPresentationSync();
+    if (previousPreferences.autoPageTurnSeconds !=
+        nextPreferences.autoPageTurnSeconds) {
+      _restartAutoTurn();
+    }
   }
 }
 

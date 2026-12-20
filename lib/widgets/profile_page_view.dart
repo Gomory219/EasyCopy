@@ -1,16 +1,20 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:reader/app_screen/route_utils.dart' show isReaderChapterUri;
 import 'package:reader/config/app_config.dart';
 import 'package:reader/models/app_preferences.dart';
 import 'package:reader/models/blocked_content.dart';
 import 'package:reader/models/page_models.dart';
 import 'package:reader/services/app_preferences_controller.dart';
 import 'package:reader/services/chinese_converter.dart';
+import 'package:reader/services/desktop_webview_environment.dart';
 import 'package:reader/services/host_manager.dart';
+import 'package:reader/services/network_transport.dart';
+import 'package:reader/services/system_proxy_resolver.dart';
 import 'package:reader/services/wallpaper_storage.dart';
+import 'package:reader/theme/app_theme.dart';
 import 'package:reader/widgets/ai_translation_settings_page.dart';
 import 'package:reader/widgets/comic_grid.dart';
 import 'package:reader/widgets/cover_image.dart';
@@ -18,9 +22,11 @@ import 'package:reader/widgets/cropped_wallpaper_image.dart';
 import 'package:reader/widgets/responsive_layout.dart';
 import 'package:reader/widgets/settings_page_scaffold.dart';
 import 'package:reader/widgets/settings_ui.dart';
+import 'package:reader/widgets/top_notice.dart';
 
 part 'profile_page_view/appearance_wallpaper.dart';
 part 'profile_page_view/host_settings_page.dart';
+part 'profile_page_view/network_settings_page.dart';
 part 'profile_page_view/profile_sections.dart';
 part 'profile_page_view/wallpaper_crop_editor.dart';
 
@@ -55,6 +61,10 @@ class ProfilePageView extends StatelessWidget {
     required this.onOpenHistoryPage,
     required this.onOpenCachedComicPage,
     required this.onOpenBlockedPage,
+    this.collectionSort = AppConfig.defaultProfileCollectionSort,
+    this.onCollectionSortChanged,
+    this.updatedCollectionHrefs = const <String>{},
+    this.onOpenUpdatedComic,
     this.onOpenCollectionsPage,
     this.onOpenHistoryPageNumber,
     this.onOpenBlockedPageNumber,
@@ -68,17 +78,15 @@ class ProfilePageView extends StatelessWidget {
     this.isCheckingForUpdates = false,
     this.onCheckForUpdates,
     this.onOpenProjectRepository,
-    this.currentHost = '',
-    this.knownHosts = const <String>[],
-    this.candidateHosts = const <String>[],
-    this.candidateHostAliases = const <String, List<String>>{},
-    this.hostSnapshot,
+    this.hostManager,
     this.isRefreshingHosts = false,
     this.onRefreshHosts,
     this.onUseAutomaticHostSelection,
     this.onSelectHost,
     this.onAddHost,
     this.onDeleteHost,
+    this.networkPreferences = const NetworkPreferences(),
+    this.onNetworkPreferencesChanged,
     this.themePreference = AppThemePreference.system,
     this.onThemePreferenceChanged,
     this.wallpaperPreferences = const WallpaperPreferences(),
@@ -86,6 +94,7 @@ class ProfilePageView extends StatelessWidget {
     this.chineseConversionMode = ChineseConversionMode.disabled,
     this.onChineseConversionModeChanged,
     this.afterContinueReading,
+    this.cachedMetadata,
     this.cachedComicCards = const <ComicCardData>[],
     this.activeSubview = ProfileSubview.root,
     super.key,
@@ -96,10 +105,14 @@ class ProfilePageView extends StatelessWidget {
   final VoidCallback onLogout;
   final ValueChanged<String> onOpenComic;
   final ValueChanged<ProfileHistoryItem> onOpenHistory;
+  final ProfileCollectionSort collectionSort;
+  final ValueChanged<ProfileCollectionSort>? onCollectionSortChanged;
   final VoidCallback onOpenCollections;
   final VoidCallback onOpenHistoryPage;
   final VoidCallback onOpenCachedComicPage;
   final VoidCallback onOpenBlockedPage;
+  final Set<String> updatedCollectionHrefs;
+  final ValueChanged<String>? onOpenUpdatedComic;
   final ValueChanged<int>? onOpenCollectionsPage;
   final ValueChanged<int>? onOpenHistoryPageNumber;
   final ValueChanged<int>? onOpenBlockedPageNumber;
@@ -113,17 +126,16 @@ class ProfilePageView extends StatelessWidget {
   final bool isCheckingForUpdates;
   final VoidCallback? onCheckForUpdates;
   final VoidCallback? onOpenProjectRepository;
-  final String currentHost;
-  final List<String> knownHosts;
-  final List<String> candidateHosts;
-  final Map<String, List<String>> candidateHostAliases;
-  final HostProbeSnapshot? hostSnapshot;
+  final HostManager? hostManager;
   final bool isRefreshingHosts;
   final FutureOr<void> Function()? onRefreshHosts;
   final FutureOr<void> Function()? onUseAutomaticHostSelection;
   final FutureOr<void> Function(String value)? onSelectHost;
   final FutureOr<String> Function(String value)? onAddHost;
   final FutureOr<void> Function(String value)? onDeleteHost;
+  final NetworkPreferences networkPreferences;
+  final FutureOr<void> Function(NetworkPreferences next)?
+  onNetworkPreferencesChanged;
   final AppThemePreference themePreference;
   final ValueChanged<AppThemePreference>? onThemePreferenceChanged;
   final WallpaperPreferences wallpaperPreferences;
@@ -131,37 +143,29 @@ class ProfilePageView extends StatelessWidget {
   final ChineseConversionMode chineseConversionMode;
   final ValueChanged<ChineseConversionMode>? onChineseConversionModeChanged;
   final Widget? afterContinueReading;
-  final List<ComicCardData> cachedComicCards;
+  final Iterable<ComicCardData> cachedComicCards;
+  final ({bool hasSubtitle, bool hasSecondary})? cachedMetadata;
   final ProfileSubview activeSubview;
   static const double _libraryPreviewWidth = 100;
 
   @override
   Widget build(BuildContext context) {
-    final bool showsHostSettings =
-        currentHost.trim().isNotEmpty ||
-        knownHosts.isNotEmpty ||
-        candidateHosts.isNotEmpty ||
-        hostSnapshot != null;
-    final List<ComicCardData> collectionCards = page.collections
-        .map(_collectionCardData)
-        .toList(growable: false);
-    final List<ComicCardData> historyCards = page.history
-        .map(_historyCardData)
-        .toList(growable: false);
+    late final collectionCards = page.collections.map(_collectionCardData);
+    late final historyCards = page.history.map(_historyCardData);
     final int collectionsTotal = page.collectionsTotal > 0
         ? page.collectionsTotal
-        : collectionCards.length;
+        : page.collections.length;
     final int historyTotal = page.historyTotal > 0
         ? page.historyTotal
-        : historyCards.length;
+        : page.history.length;
     final ValueChanged<String>? localHistoryDelete = page.isLoggedIn
         ? null
         : onDeleteHistory;
-    final TextScaler textScaler = MediaQuery.textScalerOf(context);
-    final double libraryPreviewWidth =
+    late final TextScaler textScaler = MediaQuery.textScalerOf(context);
+    late final double libraryPreviewWidth =
         textScaler.scale(_libraryPreviewWidth) +
         ComicCardInk.contentPadding * 2;
-    final double libraryPreviewHeight = _LibraryCard.previewHeightFor(
+    late final double libraryPreviewHeight = _LibraryCard.previewHeightFor(
       textScaler: textScaler,
       width: libraryPreviewWidth,
     );
@@ -169,24 +173,28 @@ class ProfilePageView extends StatelessWidget {
     if (activeSubview == ProfileSubview.cached) {
       return _buildComicCollectionSection(
         items: cachedComicCards,
+        metadata: cachedMetadata,
         emptyMessage: '还没有缓存的漫画。',
         onTap: onOpenCachedComic ?? onOpenComic,
         onLongPress: onDeleteCachedComic,
+        longPressLabel: '删除本地缓存',
         isLoading:
             isLoading || (isCachedComicsLoading && cachedComicCards.isEmpty),
       );
     }
 
     if (activeSubview == ProfileSubview.blocked) {
-      return _buildBlockedSection(context);
+      return SliverToBoxAdapter(child: _buildBlockedSection(context));
     }
 
     switch (activeSubview) {
       case ProfileSubview.collections:
         return _buildComicCollectionSection(
+          title: '我的收藏',
+          action: _collectionSortMenu(),
           items: collectionCards,
           emptyMessage: '还没有收藏的漫画。',
-          onTap: onOpenComic,
+          onTap: _openCollection,
           isLoading: isLoading,
           pager: page.collectionsPager,
           onOpenPage: onOpenCollectionsPage,
@@ -197,6 +205,7 @@ class ProfilePageView extends StatelessWidget {
           emptyMessage: '还没有浏览历史。',
           onTap: onOpenComic,
           onLongPress: localHistoryDelete,
+          longPressLabel: '删除浏览记录',
           isLoading: isLoading,
           pager: page.historyPager,
           onOpenPage: onOpenHistoryPageNumber,
@@ -207,18 +216,26 @@ class ProfilePageView extends StatelessWidget {
         break;
     }
 
-    final List<Widget> sections = <Widget>[
-      page.isLoggedIn
-          ? _buildUserCard(context, page.user)
-          : _buildLoggedOutCard(),
-    ];
-    void addSection(Widget widget) {
-      sections.add(const SizedBox(height: 18));
-      sections.add(widget);
+    final account = page.isLoggedIn
+        ? _buildUserCard(context, page.user)
+        : _buildLoggedOutCard();
+    final library = <Widget>[];
+    final recent = page.continueReading;
+    final chapterUri = recent == null
+        ? null
+        : Uri.tryParse(recent.chapterHref.trim());
+    if (recent != null &&
+        chapterUri != null &&
+        isReaderChapterUri(chapterUri)) {
+      library.add(
+        AppSurfaceCard(
+          child: _HistoryTile(item: recent, onTap: () => onOpenHistory(recent)),
+        ),
+      );
     }
 
     if (page.collections.isNotEmpty) {
-      addSection(
+      library.add(
         AppSurfaceCard(
           title: '我的收藏',
           action: _SectionHeaderAction(
@@ -233,14 +250,16 @@ class ProfilePageView extends StatelessWidget {
                 height: libraryPreviewHeight,
                 child: ListView.builder(
                   scrollDirection: Axis.horizontal,
-                  itemCount: collectionCards.length,
+                  itemCount: page.collections.length,
                   itemBuilder: (BuildContext context, int index) {
-                    final ComicCardData item = collectionCards[index];
+                    final ComicCardData item = _collectionCardData(
+                      page.collections[index],
+                    );
                     return SizedBox(
                       width: libraryPreviewWidth,
                       child: _LibraryCard(
                         item: item,
-                        onTap: () => onOpenComic(item.href),
+                        onTap: () => _openCollection(item.href),
                       ),
                     );
                   },
@@ -253,7 +272,7 @@ class ProfilePageView extends StatelessWidget {
     }
 
     if (cachedComicCards.isNotEmpty) {
-      addSection(
+      library.add(
         AppSurfaceCard(
           title: '已缓存漫画',
           action: _SectionHeaderAction(
@@ -270,7 +289,9 @@ class ProfilePageView extends StatelessWidget {
                   scrollDirection: Axis.horizontal,
                   itemCount: cachedComicCards.length,
                   itemBuilder: (BuildContext context, int index) {
-                    final ComicCardData item = cachedComicCards[index];
+                    final ComicCardData item = cachedComicCards.elementAt(
+                      index,
+                    );
                     return SizedBox(
                       width: libraryPreviewWidth,
                       child: _LibraryCard(
@@ -280,6 +301,7 @@ class ProfilePageView extends StatelessWidget {
                         onLongPress: onDeleteCachedComic == null
                             ? null
                             : () => onDeleteCachedComic!(item.href),
+                        longPressLabel: '删除本地缓存',
                       ),
                     );
                   },
@@ -291,19 +313,8 @@ class ProfilePageView extends StatelessWidget {
       );
     }
 
-    if (page.continueReading != null) {
-      addSection(
-        AppSurfaceCard(
-          title: '继续阅读',
-          child: _HistoryTile(
-            item: page.continueReading!,
-            onTap: () => onOpenHistory(page.continueReading!),
-          ),
-        ),
-      );
-    }
     if (page.history.isNotEmpty) {
-      addSection(
+      library.add(
         AppSurfaceCard(
           title: '浏览历史',
           action: _SectionHeaderAction(
@@ -318,9 +329,11 @@ class ProfilePageView extends StatelessWidget {
                 height: libraryPreviewHeight,
                 child: ListView.builder(
                   scrollDirection: Axis.horizontal,
-                  itemCount: historyCards.length,
+                  itemCount: page.history.length,
                   itemBuilder: (BuildContext context, int index) {
-                    final ComicCardData item = historyCards[index];
+                    final ComicCardData item = _historyCardData(
+                      page.history[index],
+                    );
                     return SizedBox(
                       width: libraryPreviewWidth,
                       child: _LibraryCard(
@@ -329,6 +342,7 @@ class ProfilePageView extends StatelessWidget {
                         onLongPress: localHistoryDelete == null
                             ? null
                             : () => localHistoryDelete(item.href),
+                        longPressLabel: '删除浏览记录',
                       ),
                     );
                   },
@@ -340,58 +354,65 @@ class ProfilePageView extends StatelessWidget {
       );
     }
 
-    if (afterContinueReading != null) {
-      addSection(afterContinueReading!);
-    }
+    if (afterContinueReading != null) library.add(afterContinueReading!);
 
-    addSection(
-      _SettingsCard(
-        themePreference: themePreference,
-        onThemePreferenceChanged: onThemePreferenceChanged,
-        wallpaper: wallpaperPreferences,
-        wallpaperActions: wallpaperActions,
-        chineseConversionMode: chineseConversionMode,
-        onChineseConversionModeChanged: onChineseConversionModeChanged,
-        hostEntry: showsHostSettings
-            ? _HostSettingsEntryRow(
-                currentHost: currentHost,
-                knownHosts: knownHosts,
-                candidateHosts: candidateHosts,
-                candidateHostAliases: candidateHostAliases,
-                snapshot: hostSnapshot,
-                isRefreshing: isRefreshingHosts,
-                onRefresh: onRefreshHosts,
-                onUseAutomaticSelection: onUseAutomaticHostSelection,
-                onSelectHost: onSelectHost,
-                onAddHost: onAddHost,
-                onDeleteHost: onDeleteHost,
-              )
-            : null,
-        versionLabel: versionLabel,
-        isCheckingForUpdates: isCheckingForUpdates,
-        onCheckForUpdates: onCheckForUpdates,
-        onOpenProjectRepository: onOpenProjectRepository,
-        onOpenBlockedPage: onOpenBlockedPage,
-      ),
+    final settings = _SettingsCard(
+      themePreference: themePreference,
+      onThemePreferenceChanged: onThemePreferenceChanged,
+      wallpaper: wallpaperPreferences,
+      wallpaperActions: wallpaperActions,
+      chineseConversionMode: chineseConversionMode,
+      onChineseConversionModeChanged: onChineseConversionModeChanged,
+      hostEntry: hostManager != null
+          ? _HostSettingsEntryRow(
+              manager: hostManager!,
+              isRefreshing: isRefreshingHosts,
+              onRefresh: onRefreshHosts,
+              onUseAutomaticSelection: onUseAutomaticHostSelection,
+              onSelectHost: onSelectHost,
+              onAddHost: onAddHost,
+              onDeleteHost: onDeleteHost,
+            )
+          : null,
+      networkEntry: onNetworkPreferencesChanged != null
+          ? _NetworkSettingsEntryRow(
+              preferences: networkPreferences,
+              onChanged: onNetworkPreferencesChanged!,
+              hostManager: hostManager,
+            )
+          : null,
+      versionLabel: versionLabel,
+      isCheckingForUpdates: isCheckingForUpdates,
+      onCheckForUpdates: onCheckForUpdates,
+      onOpenProjectRepository: onOpenProjectRepository,
+      onOpenBlockedPage: onOpenBlockedPage,
     );
 
+    if (usesDesktopWindowShell(context)) {
+      return SliverToBoxAdapter(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              width: 360,
+              child: Column(spacing: 18, children: [account, settings]),
+            ),
+            const SizedBox(width: 18),
+            Expanded(child: Column(spacing: 18, children: library)),
+          ],
+        ),
+      );
+    }
     final Widget content = Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: BoxConstraints(
           maxWidth: usesAndroidTabletLayout(context) ? 840 : double.infinity,
         ),
-        child: Column(children: sections),
+        child: Column(spacing: 18, children: [account, ...library, settings]),
       ),
     );
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        if (constraints.hasBoundedHeight) {
-          return SingleChildScrollView(child: content);
-        }
-        return content;
-      },
-    );
+    return SliverToBoxAdapter(child: content);
   }
 
   Widget _buildBlockedSection(BuildContext context) {
@@ -468,11 +489,19 @@ class ProfilePageView extends StatelessWidget {
     );
   }
 
+  void _openCollection(String href) {
+    final open = updatedCollectionHrefs.contains(href)
+        ? onOpenUpdatedComic ?? onOpenComic
+        : onOpenComic;
+    open(href);
+  }
+
   ComicCardData _collectionCardData(ProfileLibraryItem item) {
     return ComicCardData(
       title: item.title,
       subtitle: item.subtitle,
       secondaryText: item.secondaryText,
+      badge: updatedCollectionHrefs.contains(item.href) ? '更新' : '',
       coverUrl: item.coverUrl,
       href: item.href,
     );
@@ -490,32 +519,75 @@ class ProfilePageView extends StatelessWidget {
     );
   }
 
+  Widget _collectionSortMenu() {
+    final labels = {
+      ProfileCollectionSort.latestUpdate: '最近更新',
+      ProfileCollectionSort.readingTime: '阅读时间',
+      if (!page.isLoggedIn) ProfileCollectionSort.alphabetical: 'A-Z',
+    };
+    return PopupMenuButton<ProfileCollectionSort>(
+      tooltip: '排序方式',
+      position: PopupMenuPosition.under,
+      enabled: !isLoading && onCollectionSortChanged != null,
+      initialValue: collectionSort,
+      onSelected: (value) {
+        if (value != collectionSort) onCollectionSortChanged!(value);
+      },
+      itemBuilder: (context) => [
+        for (final entry in labels.entries)
+          PopupMenuItem(value: entry.key, child: Text(entry.value)),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(labels[collectionSort]!),
+            const Icon(Icons.arrow_drop_down_rounded),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildComicCollectionSection({
-    required List<ComicCardData> items,
+    String? title,
+    Widget? action,
+    required Iterable<ComicCardData> items,
+    ({bool hasSubtitle, bool hasSecondary})? metadata,
     required String emptyMessage,
     required ValueChanged<String> onTap,
     required bool isLoading,
     ValueChanged<String>? onLongPress,
+    String? longPressLabel,
     PagerData pager = const PagerData(),
     ValueChanged<int>? onOpenPage,
   }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        AppSurfaceCard(
-          child: isLoading
-              ? const _ProfileListLoader()
-              : ComicGrid(
+    return SliverMainAxisGroup(
+      slivers: [
+        AppSliverSurface(
+          title: title,
+          action: action,
+          sliver: isLoading
+              ? const SliverToBoxAdapter(child: _ProfileListLoader())
+              : ComicSliverGrid(
                   items: items,
+                  metadata: metadata,
                   onTap: onTap,
-                  onLongPress: onLongPress,
+                  longPressLabel: longPressLabel,
+                  onLongPress: onLongPress == null
+                      ? null
+                      : (item) => onLongPress(item.href),
                   emptyMessage: emptyMessage,
                 ),
         ),
-        if (!isLoading && _shouldShowPager(pager)) ...<Widget>[
-          const SizedBox(height: 16),
-          _ProfilePagerBar(pager: pager, onOpenPage: onOpenPage),
-        ],
+        if (!isLoading && _shouldShowPager(pager))
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: _ProfilePagerBar(pager: pager, onOpenPage: onOpenPage),
+            ),
+          ),
       ],
     );
   }
@@ -579,7 +651,7 @@ class ProfilePageView extends StatelessWidget {
                   displayName,
                   style: const TextStyle(
                     fontSize: 22,
-                    fontWeight: FontWeight.w900,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
               ),
@@ -644,7 +716,7 @@ class _ProfilePagerBar extends StatelessWidget {
                   '$currentPage / $totalPages',
                   style: const TextStyle(
                     fontSize: 16,
-                    fontWeight: FontWeight.w900,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
                 if (pager.totalLabel.isNotEmpty)

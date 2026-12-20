@@ -5,7 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:reader/config/app_config.dart';
+import 'package:reader/widgets/motion.dart';
 import 'package:reader/widgets/responsive_layout.dart';
+import 'package:reader/widgets/settings_ui.dart';
 
 class MobileFloatingNavBar extends StatelessWidget {
   const MobileFloatingNavBar({
@@ -38,7 +40,6 @@ class MobileFloatingNavBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
     final bool isTablet = usesAndroidTabletLayout(context);
-    final double pillExtent = isTablet ? 52 : 48;
 
     final Widget bar = SafeArea(
       top: false,
@@ -70,49 +71,40 @@ class MobileFloatingNavBar extends StatelessWidget {
                       ),
                     ],
                   ),
-                  child: LayoutBuilder(
-                    builder:
-                        (BuildContext context, BoxConstraints constraints) {
-                          final double slotWidth =
-                              constraints.maxWidth / destinations.length;
-                          return Stack(
-                            children: <Widget>[
-                              AnimatedPositioned(
-                                duration: const Duration(milliseconds: 420),
-                                curve: Curves.easeOutBack,
-                                left:
-                                    selectedIndex * slotWidth +
-                                    (slotWidth - pillExtent) / 2,
-                                top: 0,
-                                bottom: 0,
-                                width: pillExtent,
-                                child: const _SelectionPill(),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      FractionallySizedBox(
+                        widthFactor: 1 / destinations.length,
+                        alignment: Alignment.centerLeft,
+                        child: AnimatedSlide(
+                          duration: mobileNavigationDuration,
+                          curve: Curves.easeOutCubic,
+                          offset: Offset(selectedIndex.toDouble(), 0),
+                          child: const NavigationSelectionPill(),
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          for (
+                            int index = 0;
+                            index < destinations.length;
+                            index++
+                          )
+                            Expanded(
+                              child: _NavItem(
+                                destination: destinations[index],
+                                iconSize: isTablet ? 24 : 22,
+                                isSelected: index == selectedIndex,
+                                onTap: () {
+                                  unawaited(HapticFeedback.selectionClick());
+                                  onDestinationSelected(index);
+                                },
                               ),
-                              Row(
-                                children: <Widget>[
-                                  for (
-                                    int index = 0;
-                                    index < destinations.length;
-                                    index += 1
-                                  )
-                                    Expanded(
-                                      child: _NavItem(
-                                        destination: destinations[index],
-                                        iconSize: isTablet ? 24 : 22,
-                                        isSelected: index == selectedIndex,
-                                        onTap: () {
-                                          unawaited(
-                                            HapticFeedback.selectionClick(),
-                                          );
-                                          onDestinationSelected(index);
-                                        },
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ],
-                          );
-                        },
+                            ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -140,32 +132,6 @@ class MobileFloatingNavBar extends StatelessWidget {
           ),
         );
       },
-    );
-  }
-}
-
-class _SelectionPill extends StatelessWidget {
-  const _SelectionPill();
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: <Color>[colorScheme.primary, colorScheme.secondary],
-        ),
-        shape: BoxShape.circle,
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: colorScheme.primary.withValues(alpha: 0.38),
-            blurRadius: 14,
-            offset: const Offset(0, 5),
-          ),
-        ],
-      ),
     );
   }
 }

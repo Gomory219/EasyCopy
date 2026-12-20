@@ -72,9 +72,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 
   final DownloadCleanupGuard _cleanupGuard = DownloadCleanupGuard();
   final List<_PendingQueueCleanup> _deferredCleanups = <_PendingQueueCleanup>[];
-  final Map<String, int> _taskGenerations = <String, int>{};
-  int _nextGeneration = 0;
-  bool _isProcessingQueue = false;
+  _QueueTaskExecutionHost? _activeLease;
   bool _disposed = false;
   DownloadQueueTask? _runningTask;
   bool _storageSwitchPending = false;
@@ -86,8 +84,6 @@ class DownloadQueueManager implements DownloadMigrationQueue {
   @override
   bool get hasActiveDownloads => snapshot.isNotEmpty && !snapshot.isPaused;
 
-  DownloadStorageState get storageState => storageStateNotifier.value;
-
   bool get supportsCustomStorageSelection =>
       _downloadService.supportsCustomStorageSelection;
 
@@ -98,9 +94,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     try {
       final DownloadQueueSnapshot restored = await _queueStore.read();
       if (_disposed) return;
-      for (final DownloadQueueTask task in restored.tasks) {
-        _taskGenerations[task.id] = ++_nextGeneration;
-      }
+      _activeLease = null;
       snapshotNotifier.value = restored;
       _retryScheduler.sync(restored);
     } finally {
@@ -122,14 +116,12 @@ class DownloadQueueManager implements DownloadMigrationQueue {
   }
 
   Future<bool> addTasks(Iterable<DownloadQueueTask> newTasks) async {
-    final List<DownloadQueueTask> additions = newTasks.toList(growable: false);
+    final additions = {for (final task in newTasks) task.id: task};
     if (additions.isEmpty) {
       return snapshot.isPaused && snapshot.isNotEmpty;
     }
 
-    for (final DownloadQueueTask task in additions) {
-      _taskGenerations[task.id] = ++_nextGeneration;
-    }
+    if (additions.containsKey(_activeLease?.taskId)) _activeLease = null;
     final DownloadQueueSnapshot currentSnapshot = snapshot;
     final bool keepPaused =
         currentSnapshot.isPaused && currentSnapshot.isNotEmpty;
@@ -138,10 +130,10 @@ class DownloadQueueManager implements DownloadMigrationQueue {
         isPaused: keepPaused,
         tasks: <DownloadQueueTask>[
           ...currentSnapshot.tasks.where(
-            (task) => !additions.any((next) => next.id == task.id),
+            (task) => !additions.containsKey(task.id),
           ),
-          ...{for (final task in additions) task.id: task}.values,
-        ].toList(growable: false),
+          ...additions.values,
+        ],
       ),
     );
     if (!keepPaused) {
@@ -164,16 +156,11 @@ class DownloadQueueManager implements DownloadMigrationQueue {
       return;
     }
 
-    final DateTime now = DateTime.now();
     final List<DownloadQueueTask> tasks = currentSnapshot.tasks
         .map((DownloadQueueTask task) {
-          if (task.status == DownloadQueueTaskStatus.failed ||
-              task.status == DownloadQueueTaskStatus.paused ||
-              task.status == DownloadQueueTaskStatus.parsing ||
-              task.status == DownloadQueueTaskStatus.downloading) {
-            return _retryPolicy.queuedTask(task, now, resetAttempts: true);
-          }
-          return task;
+          return task.status == DownloadQueueTaskStatus.queued
+              ? task
+              : _retryPolicy.queuedTask(task, resetAttempts: true);
         })
         .toList(growable: false);
 
@@ -192,15 +179,10 @@ class DownloadQueueManager implements DownloadMigrationQueue {
       return;
     }
 
-    final DateTime now = DateTime.now();
     final List<DownloadQueueTask> tasks = currentSnapshot.tasks.toList(
-      growable: true,
+      growable: false,
     );
-    tasks[index] = _retryPolicy.queuedTask(
-      tasks[index],
-      now,
-      resetAttempts: true,
-    );
+    tasks[index] = _retryPolicy.queuedTask(tasks[index], resetAttempts: true);
 
     final bool shouldResume =
         currentSnapshot.isPaused &&
@@ -209,7 +191,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     await _persistSnapshot(
       currentSnapshot.copyWith(
         isPaused: shouldResume ? false : currentSnapshot.isPaused,
-        tasks: tasks.toList(growable: false),
+        tasks: tasks,
       ),
     );
     if (shouldResume || !currentSnapshot.isPaused) {
@@ -222,7 +204,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     return _removeWithCleanup(
       removed,
       scope: _comicCleanupScope(task.comicKey, task.comicTitle, removed),
-      cleanup: () => _cleanupIncompleteTasks(removed),
+      cleanup: () => _downloadService.cleanupIncompleteTasks(removed),
     );
   }
 
@@ -236,7 +218,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     return _removeWithCleanup(
       removed,
       scope: _chapterCleanupScope(cleanupTasks),
-      cleanup: () => _cleanupIncompleteTasks(cleanupTasks),
+      cleanup: () => _downloadService.cleanupIncompleteTasks(cleanupTasks),
     );
   }
 
@@ -261,7 +243,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     return _removeWithCleanup(
       removed,
       scope: _chapterCleanupScope(removed),
-      cleanup: () => _cleanupIncompleteTasks(removed),
+      cleanup: () => _downloadService.cleanupIncompleteTasks(removed),
     );
   }
 
@@ -331,14 +313,16 @@ class DownloadQueueManager implements DownloadMigrationQueue {
         ),
       );
 
-  bool _isCleanupBlocked(DownloadQueueTask task) => _cleanupGuard.blocks(
-    comicKey: task.comicKey,
-    comicPath: _downloadService.comicDirectoryPath(task.comicTitle),
-    chapterPath: _downloadService.chapterDirectoryPath(
-      task.comicTitle,
-      task.chapterLabel,
-    ),
-  );
+  bool _isCleanupBlocked(DownloadQueueTask task) =>
+      _cleanupGuard.hasReservations &&
+      _cleanupGuard.blocks(
+        comicKey: task.comicKey,
+        comicPath: _downloadService.comicDirectoryPath(task.comicTitle),
+        chapterPath: _downloadService.chapterDirectoryPath(
+          task.comicTitle,
+          task.chapterLabel,
+        ),
+      );
 
   Future<void> _removeWithCleanup(
     List<DownloadQueueTask> removed, {
@@ -354,16 +338,8 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     if (deferred) _deferredCleanups.add(pending);
     try {
       final Set<String> removedIds = removed.map((task) => task.id).toSet();
-      final DownloadQueueSnapshot current = snapshot;
-      final List<DownloadQueueTask> remaining = current.tasks
-          .where((DownloadQueueTask task) => !removedIds.contains(task.id))
-          .toList(growable: false);
-      await _persistSnapshot(
-        current.copyWith(
-          isPaused: remaining.isNotEmpty && current.isPaused,
-          tasks: remaining,
-        ),
-      );
+      if (removedIds.contains(_activeLease?.taskId)) _activeLease = null;
+      await _removeTasksFromQueue(removedIds);
     } catch (_) {
       if (!deferred) {
         try {
@@ -424,7 +400,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 
   @override
   Future<bool> suspendForStorageSwitch() async {
-    final bool wasRunning = snapshot.isNotEmpty && !snapshot.isPaused;
+    final bool wasRunning = hasActiveDownloads;
     _storageSwitchPending = true;
     try {
       if (wasRunning) await _persistSnapshot(snapshot.copyWith(isPaused: true));
@@ -465,7 +441,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 
   Future<void> ensureRunning() async {
     if (_disposed ||
-        _isProcessingQueue ||
+        _queueIdle != null ||
         storageBusyNotifier.value ||
         _storageSwitchPending ||
         snapshot.isPaused ||
@@ -474,7 +450,6 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     }
 
     // 磁盘检查前锁定队列，防止并发启动同一任务。
-    _isProcessingQueue = true;
     final Completer<void> idle = Completer<void>();
     _queueIdle = idle;
     try {
@@ -522,7 +497,6 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     } catch (error) {
       _pauseQueueAfterError(error);
     } finally {
-      _isProcessingQueue = false;
       _queueIdle = null;
       idle.complete();
     }
@@ -549,10 +523,8 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 
     _retryScheduler.cancel(taskId);
     try {
-      await _updateTask(_retryPolicy.queuedTask(latestTask, DateTime.now()));
-      if (!_isProcessingQueue) {
-        unawaited(ensureRunning());
-      }
+      await _updateTask(_retryPolicy.queuedTask(latestTask));
+      unawaited(ensureRunning());
     } catch (error) {
       _pauseQueueAfterError(error);
     }
@@ -587,12 +559,12 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     await _queueStore.write(nextSnapshot);
   }
 
-  Future<void> _removeTaskFromQueue(DownloadQueueTask task) async {
+  Future<void> _removeTasksFromQueue(Set<String> removedIds) {
     final DownloadQueueSnapshot current = snapshot;
     final List<DownloadQueueTask> remaining = current.tasks
-        .where((DownloadQueueTask item) => item.id != task.id)
+        .where((task) => !removedIds.contains(task.id))
         .toList(growable: false);
-    await _persistSnapshot(
+    return _persistSnapshot(
       current.copyWith(
         isPaused: remaining.isNotEmpty && current.isPaused,
         tasks: remaining,
@@ -622,11 +594,11 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     }
 
     final List<DownloadQueueTask> tasks = currentSnapshot.tasks.toList(
-      growable: true,
+      growable: false,
     );
     tasks[index] = updatedTask;
     final DownloadQueueSnapshot nextSnapshot = currentSnapshot.copyWith(
-      tasks: tasks.toList(growable: false),
+      tasks: tasks,
     );
     if (persist) {
       await _persistSnapshot(nextSnapshot);
@@ -637,15 +609,8 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 
   Future<void> _runTask(DownloadQueueTask task) async {
     _runningTask = task;
-    final int generation = _taskGenerations.putIfAbsent(
-      task.id,
-      () => ++_nextGeneration,
-    );
-    final _QueueTaskExecutionHost host = _QueueTaskExecutionHost(
-      this,
-      task.id,
-      generation,
-    );
+    final host = _QueueTaskExecutionHost(this, task.id);
+    _activeLease = host;
     try {
       final DownloadTaskExecutionResult result = await _writes.write(
         () => _taskExecutor.execute(task, host),
@@ -657,7 +622,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
             await _cleanupCancelledTask(task);
             break;
           }
-          await _removeTaskFromQueue(task);
+          await _removeTasksFromQueue({task.id});
           await _notifyLibraryChanged(CacheLibraryRefreshReason.queueChanged);
           if (snapshot.isEmpty) _notify('后台缓存已完成');
         case DownloadTaskOutcome.paused:
@@ -670,7 +635,6 @@ class DownloadQueueManager implements DownloadMigrationQueue {
                     latest.totalImages > 0 && latest.completedImages > 0
                     ? '已暂停 ${latest.completedImages}/${latest.totalImages}'
                     : '已暂停',
-                updatedAt: DateTime.now(),
               ),
             );
           }
@@ -687,6 +651,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
       try {
         await _finishDeferredCleanups(task);
       } finally {
+        _activeLease = null;
         _runningTask = null;
       }
     }
@@ -725,7 +690,7 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     await _runCleanup(
       _PendingQueueCleanup(
         scope,
-        () => _cleanupIncompleteTasks(<DownloadQueueTask>[task]),
+        () => _downloadService.cleanupIncompleteTasks([task]),
       ),
     );
   }
@@ -749,40 +714,25 @@ class DownloadQueueManager implements DownloadMigrationQueue {
     }
   }
 
-  Future<void> _cleanupIncompleteTasks(
-    Iterable<DownloadQueueTask> tasks,
-  ) async {
-    if (_disposed) return;
-    await _downloadService.cleanupIncompleteTasks(tasks);
-  }
-
   Future<void> _deleteCachedComicByKeyOrTitle({
     required String comicKey,
     required String fallbackTitle,
   }) async {
     final List<CachedComicLibraryEntry> library = await _downloadService
         .loadCachedLibrary();
-    final CachedComicLibraryEntry? match = library
-        .cast<CachedComicLibraryEntry?>()
-        .firstWhere(
-          (CachedComicLibraryEntry? entry) =>
-              entry != null &&
-              entry.comicHref.isNotEmpty &&
-              Uri.tryParse(entry.comicHref) != null &&
-              _comicKey(entry.comicHref) == comicKey,
-          orElse: () => null,
-        );
-    if (match != null) {
-      await _downloadService.deleteCachedComic(match);
-      return;
+    for (final entry in library) {
+      if (entry.comicHref.isNotEmpty &&
+          Uri.tryParse(entry.comicHref) != null &&
+          UriKeys.pathKey(entry.comicHref) == comicKey) {
+        await _downloadService.deleteCachedComic(entry);
+        return;
+      }
     }
     await _downloadService.deleteComicCache(
       comicTitle: fallbackTitle,
       comicHref: comicKey,
     );
   }
-
-  String _comicKey(String value) => UriKeys.pathKey(value);
 
   Future<void> _notifyLibraryChanged(CacheLibraryRefreshReason reason) async {
     if (_disposed || _onLibraryChanged == null) {
@@ -800,15 +750,14 @@ class DownloadQueueManager implements DownloadMigrationQueue {
 }
 
 class _QueueTaskExecutionHost implements DownloadTaskExecutionHost {
-  const _QueueTaskExecutionHost(this.manager, this.taskId, this.generation);
+  const _QueueTaskExecutionHost(this.manager, this.taskId);
 
   final DownloadQueueManager manager;
   final String taskId;
-  final int generation;
 
   @override
   DownloadQueueTask? get currentTask =>
-      manager._disposed || manager._taskGenerations[taskId] != generation
+      manager._disposed || !identical(manager._activeLease, this)
       ? null
       : manager._taskById(taskId);
 

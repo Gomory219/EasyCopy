@@ -17,53 +17,19 @@ class AppSurfaceCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final bool isLight = colorScheme.brightness == Brightness.light;
-    final bool isWideLayout = usesWideLayout(context);
-    final bool useGlassEffect =
-        isWideLayout &&
-        Theme.of(context).scaffoldBackgroundColor == Colors.transparent;
-
-    final Color cardColor = useGlassEffect
-        ? colorScheme.surface.withValues(alpha: 0.58)
-        : isLight
-        ? colorScheme.surfaceContainerLow
-        : colorScheme.surfaceContainerHigh;
-
+    final decoration = _surfaceDecoration(context);
     // InkWell 需要最近的 Material 层。
     return Material(
-      color: cardColor,
+      color: decoration.color,
       clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(24),
-        side: useGlassEffect
-            ? BorderSide(
-                color: colorScheme.outlineVariant.withValues(alpha: 0.22),
-                width: 1.2,
-              )
-            : BorderSide.none,
-      ),
+      shape: decoration.shape,
       child: Padding(
         padding: padding,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             if (title != null || action != null) ...<Widget>[
-              Row(
-                children: <Widget>[
-                  if (title != null)
-                    Expanded(
-                      child: Text(
-                        title!,
-                        style: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w900,
-                        ),
-                      ),
-                    ),
-                  if (action != null) action!,
-                ],
-              ),
+              _SurfaceHeader(title: title, action: action),
               const SizedBox(height: 14),
             ],
             child,
@@ -72,6 +38,89 @@ class AppSurfaceCard extends StatelessWidget {
       ),
     );
   }
+}
+
+class _SurfaceHeader extends StatelessWidget {
+  const _SurfaceHeader({this.title, this.action});
+  final String? title;
+  final Widget? action;
+  @override
+  Widget build(BuildContext context) => Row(
+    children: <Widget>[
+      if (title != null)
+        Expanded(
+          child: Text(
+            title!,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+          ),
+        ),
+      if (action != null) action!,
+    ],
+  );
+}
+
+ShapeDecoration _surfaceDecoration(BuildContext context) {
+  final ThemeData theme = Theme.of(context);
+  final ColorScheme colorScheme = theme.colorScheme;
+  final bool isLight = colorScheme.brightness == Brightness.light;
+  final bool useGlassEffect =
+      usesWideLayout(context) &&
+      theme.scaffoldBackgroundColor == Colors.transparent;
+
+  final Color cardColor = useGlassEffect
+      ? colorScheme.surface.withValues(alpha: 0.58)
+      : isLight
+      ? colorScheme.surfaceContainerLow
+      : colorScheme.surfaceContainerHigh;
+
+  return ShapeDecoration(
+    color: cardColor,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(24),
+      side: useGlassEffect
+          ? BorderSide(
+              color: colorScheme.outlineVariant.withValues(alpha: 0.22),
+              width: 1.2,
+            )
+          : BorderSide.none,
+    ),
+  );
+}
+
+class AppSliverSurface extends StatelessWidget {
+  const AppSliverSurface({
+    required this.sliver,
+    this.title,
+    this.action,
+    this.padding = const EdgeInsets.all(18),
+    super.key,
+  });
+
+  final Widget sliver;
+  final String? title;
+  final Widget? action;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) => DecoratedSliver(
+    decoration: _surfaceDecoration(context),
+    sliver: SliverPadding(
+      padding: padding,
+      sliver: title == null && action == null
+          ? sliver
+          : SliverMainAxisGroup(
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 14),
+                    child: _SurfaceHeader(title: title, action: action),
+                  ),
+                ),
+                sliver,
+              ],
+            ),
+    ),
+  );
 }
 
 class SettingsSection extends StatelessWidget {
@@ -135,15 +184,14 @@ class SettingsSelectRow<T> extends StatelessWidget {
   final List<DropdownMenuItem<T>> items;
   final ValueChanged<T?> onChanged;
 
+  Iterable<_SelectItem<T>> get _options =>
+      items.map(_SelectItem<T>.fromDropdownItem);
+
   @override
   Widget build(BuildContext context) {
-    final _SelectItem<T>? selectedItem = items
-        .map(_SelectItem<T>.fromDropdownItem)
-        .cast<_SelectItem<T>?>()
-        .firstWhere(
-          (_SelectItem<T>? item) => item?.value == value,
-          orElse: () => null,
-        );
+    final selectedItem = _options
+        .where((item) => item.value == value)
+        .firstOrNull;
 
     return _SettingsRow(
       label: label,
@@ -171,9 +219,7 @@ class SettingsSelectRow<T> extends StatelessWidget {
   }
 
   Future<void> _showSelectorSheet(BuildContext context) async {
-    final List<_SelectItem<T>> options = items
-        .map(_SelectItem<T>.fromDropdownItem)
-        .toList(growable: false);
+    final options = _options.toList(growable: false);
     final T? nextValue = await showModalBottomSheet<T>(
       context: context,
       showDragHandle: true,
@@ -312,4 +358,30 @@ class _SelectItem<T> {
 
   final T value;
   final String label;
+}
+
+class NavigationSelectionPill extends StatelessWidget {
+  const NavigationSelectionPill({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[colorScheme.primary, colorScheme.secondary],
+        ),
+        shape: BoxShape.circle,
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: colorScheme.primary.withValues(alpha: 0.38),
+            blurRadius: 14,
+            offset: const Offset(0, 5),
+          ),
+        ],
+      ),
+    );
+  }
 }

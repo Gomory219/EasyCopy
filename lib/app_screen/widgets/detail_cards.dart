@@ -21,14 +21,11 @@ class DetailHeroCard extends StatelessWidget {
   final ValueChanged<String> onTagTap;
   final ValueChanged<String> onAuthorTap;
 
-  List<String> _searchLabels(String value) {
-    final List<String> labels = <String>[];
+  Set<String> _searchLabels(String value) {
+    final Set<String> labels = <String>{};
     for (final String segment in value.split(RegExp(r'\s*[\/／]\s*'))) {
       final String normalized = segment.trim();
-      if (normalized.isEmpty || labels.contains(normalized)) {
-        continue;
-      }
-      labels.add(normalized);
+      if (normalized.isNotEmpty) labels.add(normalized);
     }
     if (labels.isEmpty && value.trim().isNotEmpty) {
       labels.add(value.trim());
@@ -38,102 +35,59 @@ class DetailHeroCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final List<String> authorLabels = _searchLabels(page.authors);
     if (usesWideLayout(context)) {
-      return _buildDesktopHero(context, authorLabels);
+      return _buildDesktopHero(context);
     }
-    return _buildMobileCard(context, authorLabels);
+    return _buildMobileCard(context);
   }
 
-  Widget _buildDesktopHero(BuildContext context, List<String> authorLabels) {
+  Widget _buildDesktopHero(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
+    final split = usesDesktopWindowShell(context);
+    final info = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _AdaptiveTitle(
+          text: page.title,
+          fontSizes: const [27, 23, 20],
+          lineHeight: 1.15,
+          color: colorScheme.onSurface,
+        ),
+        ..._buildTitleMeta(context),
+        ..._buildDetails(wide: !split),
+      ],
+    );
+    final cover = _HoverFloatCover(coverUrl: page.coverUrl);
     return ClipRRect(
       borderRadius: BorderRadius.circular(28),
       child: Stack(
         children: <Widget>[
           Positioned.fill(child: _BlurredCoverBanner(coverUrl: page.coverUrl)),
           Padding(
-            padding: const EdgeInsets.all(26),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                _HoverFloatCover(coverUrl: page.coverUrl),
-                const SizedBox(width: 26),
-                Expanded(
-                  child: Column(
+            padding: EdgeInsets.all(split ? 20 : 26),
+            child: split
+                ? Column(
+                    spacing: 18,
+                    children: [
+                      SizedBox(width: 156, child: cover),
+                      info,
+                    ],
+                  )
+                : Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      _AdaptiveTitle(
-                        text: page.title,
-                        fontSizes: const <double>[27, 23, 20],
-                        lineHeight: 1.15,
-                        color: colorScheme.onSurface,
-                      ),
-                      ..._buildTitleMeta(context, authorLabels),
-                      if (page.summary.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 16),
-                        _buildSummary(),
-                      ],
-                      if (page.tags.isNotEmpty) ...<Widget>[
-                        const SizedBox(height: 14),
-                        _buildTagChips(),
-                      ],
-                      const SizedBox(height: 22),
-                      Row(
-                        children: <Widget>[
-                          FilledButton.icon(
-                            onPressed: onReadNow,
-                            style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 26,
-                                vertical: 16,
-                              ),
-                            ),
-                            icon: const Icon(Icons.chrome_reader_mode_rounded),
-                            label: const Text('开始阅读'),
-                          ),
-                          if (!isLocalComic(page.uri)) ...<Widget>[
-                            const SizedBox(width: 12),
-                            FilledButton.tonalIcon(
-                              onPressed: isCollectionBusy
-                                  ? null
-                                  : onToggleCollection,
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20,
-                                  vertical: 16,
-                                ),
-                              ),
-                              icon: _buildCollectionIcon(),
-                              label: Text(page.isCollected ? '取消收藏' : '加入书架'),
-                            ),
-                            const SizedBox(width: 12),
-                            FilledButton.tonalIcon(
-                              onPressed: onDownload,
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 20,
-                                  vertical: 16,
-                                ),
-                              ),
-                              icon: const Icon(Icons.download_rounded),
-                              label: const Text('缓存章节'),
-                            ),
-                          ],
-                        ],
-                      ),
+                    spacing: 26,
+                    children: [
+                      cover,
+                      Expanded(child: info),
                     ],
                   ),
-                ),
-              ],
-            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildMobileCard(BuildContext context, List<String> authorLabels) {
+  Widget _buildMobileCard(BuildContext context) {
     return AppSurfaceCard(
       padding: const EdgeInsets.all(18),
       child: Column(
@@ -156,63 +110,75 @@ class DetailHeroCard extends StatelessWidget {
                       fontSizes: const <double>[24, 20, 17],
                       lineHeight: 1.15,
                     ),
-                    ..._buildTitleMeta(context, authorLabels),
+                    ..._buildTitleMeta(context),
                   ],
                 ),
               ),
             ],
           ),
           // 简介与标签排在整行下面，跟着封面右侧那列走会在封面下方留出空白。
-          if (page.summary.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 16),
-            _buildSummary(),
-          ],
-          if (page.tags.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 14),
-            _buildTagChips(),
-          ],
-          const SizedBox(height: 18),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: onReadNow,
-                  icon: const Icon(Icons.chrome_reader_mode_rounded),
-                  label: const Text('开始阅读'),
-                ),
-              ),
-              if (!isLocalComic(page.uri)) ...<Widget>[
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton.tonalIcon(
-                    onPressed: isCollectionBusy ? null : onToggleCollection,
-                    icon: _buildCollectionIcon(),
-                    label: Text(page.isCollected ? '取消收藏' : '加入书架'),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          if (!isLocalComic(page.uri)) ...<Widget>[
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.tonalIcon(
-                onPressed: onDownload,
-                icon: const Icon(Icons.download_rounded),
-                label: const Text('缓存章节'),
-              ),
-            ),
-          ],
+          ..._buildDetails(wide: false),
         ],
       ),
     );
   }
 
-  List<Widget> _buildTitleMeta(
-    BuildContext context,
-    List<String> authorLabels,
-  ) {
+  List<Widget> _buildDetails({required bool wide}) {
+    final bool remote = !isLocalComic(page.uri);
+    ButtonStyle? buttonStyle(double horizontal) => wide
+        ? FilledButton.styleFrom(
+            padding: EdgeInsets.symmetric(horizontal: horizontal, vertical: 16),
+          )
+        : null;
+    Widget rowButton(Widget button) => wide ? button : Expanded(child: button);
+
+    final Widget read = FilledButton.icon(
+      onPressed: onReadNow,
+      style: buttonStyle(26),
+      icon: const Icon(Icons.chrome_reader_mode_rounded),
+      label: const Text('开始阅读'),
+    );
+    late final ButtonStyle? secondaryStyle = buttonStyle(20);
+    late final Widget collection = FilledButton.tonalIcon(
+      onPressed: isCollectionBusy ? null : onToggleCollection,
+      style: secondaryStyle,
+      icon: _buildCollectionIcon(),
+      label: Text(page.isCollected ? '取消收藏' : '加入书架'),
+    );
+    late final Widget download = FilledButton.tonalIcon(
+      onPressed: onDownload,
+      style: secondaryStyle,
+      icon: const Icon(Icons.download_rounded),
+      label: const Text('缓存章节'),
+    );
+    return <Widget>[
+      if (page.summary.isNotEmpty) ...<Widget>[
+        const SizedBox(height: 16),
+        _buildSummary(),
+      ],
+      if (page.tags.isNotEmpty) ...<Widget>[
+        const SizedBox(height: 14),
+        _buildTagChips(),
+      ],
+      SizedBox(height: wide ? 22 : 18),
+      Row(
+        children: <Widget>[
+          rowButton(read),
+          if (remote) ...<Widget>[
+            const SizedBox(width: 12),
+            rowButton(collection),
+            if (wide) ...<Widget>[const SizedBox(width: 12), download],
+          ],
+        ],
+      ),
+      if (remote && !wide) ...<Widget>[
+        const SizedBox(height: 12),
+        SizedBox(width: double.infinity, child: download),
+      ],
+    ];
+  }
+
+  List<Widget> _buildTitleMeta(BuildContext context) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
     final List<String> metaParts = <String>[
       if (page.status.isNotEmpty) page.status,
@@ -227,7 +193,7 @@ class DetailHeroCard extends StatelessWidget {
             onTap: () => onAuthorTap(author.href),
           )
       else
-        for (final String author in authorLabels)
+        for (final String author in _searchLabels(page.authors))
           _buildAuthorChip(
             context,
             label: author,
@@ -280,14 +246,16 @@ class DetailHeroCard extends StatelessWidget {
               color: colorScheme.onPrimaryContainer,
             ),
             const SizedBox(width: 5),
-            Text(
-              ChineseConverter.instance.convert(label),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: colorScheme.onPrimaryContainer,
+            Flexible(
+              child: Text(
+                ChineseConverter.instance.convert(label),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: colorScheme.onPrimaryContainer,
+                ),
               ),
             ),
           ],
@@ -370,22 +338,22 @@ class _AdaptiveTitle extends StatelessWidget {
           TextStyle(
             fontSize: fontSize,
             height: lineHeight,
-            fontWeight: FontWeight.w900,
+            fontWeight: FontWeight.w700,
             color: color,
           ),
         );
 
-        TextStyle style = styleOf(fontSizes.last);
+        late TextStyle style;
         for (final double fontSize in fontSizes) {
-          final TextStyle candidate = styleOf(fontSize);
-          if (_fits(
-            candidate,
-            value,
-            constraints.maxWidth,
-            textScaler,
-            textDirection,
-          )) {
-            style = candidate;
+          style = styleOf(fontSize);
+          if (fontSize == fontSizes.last ||
+              _fits(
+                style,
+                value,
+                constraints.maxWidth,
+                textScaler,
+                textDirection,
+              )) {
             break;
           }
         }
@@ -505,37 +473,6 @@ class _HoverFloatCoverState extends State<_HoverFloatCover> {
   }
 }
 
-/// 章节分组切换的淡入容器：只让当前内容参与布局。
-///
-/// AnimatedSwitcher 默认的 layoutBuilder 会把旧内容一起塞进 Stack，切换章节
-/// tab 时卡片高度被钉在旧列表上、旧章节压在新章节下面；同一话同时出现在两个
-/// 分组里时，[ChapterGrid] 复用的 GlobalKey 还会撞车。旧内容直接退出即可。
-class DetailSectionSwitcher extends StatelessWidget {
-  const DetailSectionSwitcher({required this.contentKey, required this.child});
-
-  final String contentKey;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 320),
-      switchInCurve: Curves.easeOutCubic,
-      layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) =>
-          currentChild ?? const SizedBox.shrink(),
-      transitionBuilder: (Widget child, Animation<double> animation) =>
-          FadeTransition(
-            opacity: CurvedAnimation(
-              parent: animation,
-              curve: Curves.easeOutCubic,
-            ),
-            child: child,
-          ),
-      child: KeyedSubtree(key: ValueKey<String>(contentKey), child: child),
-    );
-  }
-}
-
 class ChapterGrid extends StatelessWidget {
   const ChapterGrid({
     required this.chapters,
@@ -543,7 +480,8 @@ class ChapterGrid extends StatelessWidget {
     this.downloadedChapterPathKeys = const <String>{},
     this.visitedChapterPathKeys = const <String>{},
     this.lastReadChapterPathKey = '',
-    this.itemKeyBuilder,
+    this.onLayout,
+    super.key,
   });
 
   final List<ChapterData> chapters;
@@ -551,7 +489,7 @@ class ChapterGrid extends StatelessWidget {
   final Set<String> downloadedChapterPathKeys;
   final Set<String> visitedChapterPathKeys;
   final String lastReadChapterPathKey;
-  final GlobalKey Function(String chapterPathKey)? itemKeyBuilder;
+  final void Function(SliverConstraints, SliverGridDelegate)? onLayout;
 
   @override
   Widget build(BuildContext context) {
@@ -571,40 +509,27 @@ class ChapterGrid extends StatelessWidget {
     final Color tileColor = colorScheme.brightness == Brightness.light
         ? colorScheme.surfaceContainerLowest
         : colorScheme.surfaceContainerHighest;
-    // 已缓存的底色跟着对勾图标走 success 色，之前的 primaryContainer 和状态本身没关系。
-    final Color downloadedTileColor = Color.alphaBlend(
-      downloadedColor.withValues(alpha: 0.12),
-      tileColor,
-    );
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final double maxWidth = constraints.maxWidth.isFinite
-            ? constraints.maxWidth
-            : MediaQuery.sizeOf(context).width;
-        final bool isWideLayout = usesWideLayout(context);
-        final int crossAxisCount = responsiveComicCrossAxisCount(
-          context,
-          maxWidth,
-          minItemWidth: 132,
-          spacing: 10,
-          maxCount: 6,
+    const spacing = 10.0;
+    const minWidth = 124.0;
+    final rowHeight = MediaQuery.textScalerOf(context).scale(13) * 1.1 + 32;
+    return responsiveSliverGrid(
+      spacing: spacing,
+      columnCount: (width) =>
+          ((width + spacing) / (minWidth + spacing)).floor().clamp(3, 6),
+      onLayout: onLayout,
+      builder: (crossAxisCount, _) {
+        final delegate = SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: crossAxisCount,
+          crossAxisSpacing: spacing,
+          mainAxisSpacing: spacing,
+          mainAxisExtent: rowHeight,
         );
-        return GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
+        return SliverGrid.builder(
+          gridDelegate: delegate,
           itemCount: chapters.length,
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: crossAxisCount,
-            crossAxisSpacing: 10,
-            mainAxisSpacing: 10,
-            childAspectRatio: isWideLayout ? 2.6 : 2.0,
-          ),
-          itemBuilder: (BuildContext context, int index) {
+          itemBuilder: (context, index) {
             final ChapterData chapter = chapters[index];
-            final Uri? chapterUri = Uri.tryParse(chapter.href);
-            final String chapterPathKey = chapterUri == null
-                ? ''
-                : Uri(path: chapterUri.path).toString();
+            final chapterPathKey = UriKeys.pathKey(chapter.href);
             final bool isDownloaded = downloadedChapterPathKeys.contains(
               chapterPathKey,
             );
@@ -627,16 +552,10 @@ class ChapterGrid extends StatelessWidget {
                       ? lastReadColor
                       : isVisited
                       ? colorScheme.primaryContainer
-                      : isDownloaded
-                      ? downloadedTileColor
                       : tileColor,
                   borderRadius: BorderRadius.circular(14),
                   border: isLastRead
                       ? Border.all(color: lastReadBorderColor, width: 1.2)
-                      : isDownloaded
-                      ? Border.all(
-                          color: downloadedColor.withValues(alpha: 0.72),
-                        )
                       : isVisited
                       ? Border.all(
                           color: colorScheme.primary.withValues(alpha: 0.45),
@@ -658,7 +577,7 @@ class ChapterGrid extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 13,
                           height: 1.1,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w600,
                           color: isLastRead
                               ? onLastReadColor
                               : isVisited
@@ -667,37 +586,19 @@ class ChapterGrid extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (isLastRead || isDownloaded) ...<Widget>[
+                    if (isDownloaded) ...<Widget>[
                       const SizedBox(width: 4),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: <Widget>[
-                          if (isLastRead)
-                            Icon(
-                              Icons.bookmark_rounded,
-                              size: 13,
-                              color: onLastReadColor,
-                            ),
-                          if (isDownloaded) ...<Widget>[
-                            if (isLastRead) const SizedBox(height: 3),
-                            Icon(
-                              Icons.check_circle_rounded,
-                              size: 13,
-                              color: downloadedColor,
-                            ),
-                          ],
-                        ],
+                      Icon(
+                        Icons.check_circle_rounded,
+                        size: 14,
+                        color: isLastRead ? onLastReadColor : downloadedColor,
                       ),
                     ],
                   ],
                 ),
               ),
             );
-            final GlobalKey? itemKey = itemKeyBuilder?.call(chapterPathKey);
-            return itemKey == null
-                ? child
-                : KeyedSubtree(key: itemKey, child: child);
+            return Material(type: MaterialType.transparency, child: child);
           },
         );
       },

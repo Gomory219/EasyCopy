@@ -15,9 +15,12 @@ class PagerCard extends StatelessWidget {
   final VoidCallback? onNext;
   final ValueChanged<int>? onJumpToPage;
 
-  void _runAction(BuildContext context, VoidCallback? action) {
-    FocusScope.of(context).unfocus();
-    action?.call();
+  VoidCallback? _stepAction(BuildContext context, VoidCallback? action) {
+    if (action == null) return null;
+    return () {
+      FocusScope.of(context).unfocus();
+      action();
+    };
   }
 
   Future<void> _openJumpSheet(BuildContext context) async {
@@ -49,61 +52,26 @@ class PagerCard extends StatelessWidget {
         pager.currentPageNumber?.toString() ??
         (pager.currentLabel.isEmpty ? '--' : pager.currentLabel);
     final String totalDisplay = totalPageCount?.toString() ?? '';
-    final bool jumpable = onJumpToPage != null;
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: <Widget>[
-        _PagerSideButton(
+        _PagerStepButton(
           icon: Icons.arrow_back_rounded,
-          onPressed: onPrev == null ? null : () => _runAction(context, onPrev),
+          onPressed: _stepAction(context, onPrev),
         ),
         const SizedBox(width: 10),
         _PagerIndicatorChip(
           current: currentDisplay,
           total: totalDisplay,
-          enabled: jumpable,
-          onTap: jumpable ? () => _openJumpSheet(context) : null,
+          onTap: onJumpToPage == null ? null : () => _openJumpSheet(context),
         ),
         const SizedBox(width: 10),
-        _PagerSideButton(
+        _PagerStepButton(
           icon: Icons.arrow_forward_rounded,
-          onPressed: onNext == null ? null : () => _runAction(context, onNext),
+          onPressed: _stepAction(context, onNext),
         ),
       ],
-    );
-  }
-}
-
-class _PagerSideButton extends StatelessWidget {
-  const _PagerSideButton({required this.icon, this.onPressed});
-
-  final IconData icon;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final bool enabled = onPressed != null;
-    final Color background = enabled
-        ? colorScheme.surfaceContainerHigh
-        : colorScheme.surfaceContainerLow.withValues(alpha: 0.6);
-    final Color foreground = enabled
-        ? colorScheme.onSurface
-        : colorScheme.onSurface.withValues(alpha: 0.32);
-    return Material(
-      color: background,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onPressed,
-        borderRadius: BorderRadius.circular(14),
-        child: SizedBox(
-          width: 48,
-          height: 44,
-          child: Icon(icon, size: 22, color: foreground),
-        ),
-      ),
     );
   }
 }
@@ -112,13 +80,11 @@ class _PagerIndicatorChip extends StatelessWidget {
   const _PagerIndicatorChip({
     required this.current,
     required this.total,
-    required this.enabled,
     this.onTap,
   });
 
   final String current;
   final String total;
-  final bool enabled;
   final VoidCallback? onTap;
 
   @override
@@ -130,7 +96,7 @@ class _PagerIndicatorChip extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: enabled ? onTap : null,
+        onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -143,7 +109,7 @@ class _PagerIndicatorChip extends StatelessWidget {
                 current,
                 style: TextStyle(
                   fontSize: 14,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w600,
                   color: colorScheme.onSecondaryContainer,
                   height: 1,
                 ),
@@ -212,12 +178,8 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
 
   int _clampToRange(int value) {
     final int? total = widget.totalPageCount;
-    if (total == null || total <= 0) {
-      return value < 1 ? 1 : value;
-    }
     if (value < 1) return 1;
-    if (value > total) return total;
-    return value;
+    return total != null && total > 0 && value > total ? total : value;
   }
 
   void _setPage(int value, {bool syncText = true}) {
@@ -225,9 +187,10 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
     setState(() {
       _selectedPage = next;
       if (syncText) {
+        final String text = next.toString();
         _textController.value = TextEditingValue(
-          text: next.toString(),
-          selection: TextSelection.collapsed(offset: next.toString().length),
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
         );
       }
     });
@@ -262,7 +225,7 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
                   '跳转到指定页',
                   style: TextStyle(
                     fontSize: 18,
-                    fontWeight: FontWeight.w900,
+                    fontWeight: FontWeight.w700,
                     color: colorScheme.onSurface,
                   ),
                 ),
@@ -322,7 +285,7 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
                 trackHeight: 4,
               ),
               child: Slider(
-                value: _selectedPage.toDouble().clamp(1, total.toDouble()),
+                value: _selectedPage.toDouble(),
                 min: 1,
                 max: total.toDouble(),
                 divisions: total - 1,
@@ -346,7 +309,7 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
                   ],
                   style: TextStyle(
                     fontSize: 16,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: FontWeight.w600,
                     color: colorScheme.onSurface,
                   ),
                   decoration: InputDecoration(
@@ -373,7 +336,7 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
                   icon: const Icon(Icons.arrow_forward_rounded, size: 18),
                   label: const Text(
                     '前往',
-                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                    style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                   ),
                   style: FilledButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 22),
@@ -392,14 +355,10 @@ class _PagerJumpSheetState extends State<_PagerJumpSheet> {
 }
 
 class _PagerStepButton extends StatelessWidget {
-  const _PagerStepButton({
-    required this.icon,
-    required this.label,
-    this.onPressed,
-  });
+  const _PagerStepButton({required this.icon, this.label, this.onPressed});
 
   final IconData icon;
-  final String label;
+  final String? label;
   final VoidCallback? onPressed;
 
   @override
@@ -412,31 +371,41 @@ class _PagerStepButton extends StatelessWidget {
     final Color foreground = enabled
         ? colorScheme.onSurface
         : colorScheme.onSurface.withValues(alpha: 0.32);
+    final radius = BorderRadius.circular(label == null ? 14 : 12);
     return Material(
       color: background,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: radius,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onPressed,
-        borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(icon, size: 16, color: foreground),
-              const SizedBox(width: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  fontWeight: FontWeight.w800,
-                  fontSize: 12,
-                  color: foreground,
+        borderRadius: radius,
+        child: label == null
+            ? SizedBox(
+                width: 48,
+                height: 44,
+                child: Icon(icon, size: 22, color: foreground),
+              )
+            : Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(icon, size: 16, color: foreground),
+                    const SizedBox(width: 4),
+                    Text(
+                      label!,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 12,
+                        color: foreground,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-        ),
       ),
     );
   }

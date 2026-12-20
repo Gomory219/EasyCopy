@@ -41,6 +41,8 @@ class AppPreferencesController extends ChangeNotifier {
   AiTranslationPreferences get aiTranslationPreferences =>
       _preferences.aiTranslationPreferences;
 
+  NetworkPreferences get networkPreferences => _preferences.networkPreferences;
+
   ProfileCollectionSort get profileCollectionSort =>
       _preferences.profileCollectionSort;
 
@@ -63,7 +65,7 @@ class AppPreferencesController extends ChangeNotifier {
       return current.lastPrimaryTabIndex == normalizedIndex
           ? current
           : current.copyWith(lastPrimaryTabIndex: normalizedIndex);
-    });
+    }, notify: false);
   }
 
   Future<void> setProfileCollectionSort(ProfileCollectionSort sort) {
@@ -115,6 +117,16 @@ class AppPreferencesController extends ChangeNotifier {
     );
   }
 
+  Future<void> updateNetworkPreferences(
+    NetworkPreferences Function(NetworkPreferences current) transform,
+  ) {
+    return _updatePreferences(
+      (AppPreferences current) => current.copyWith(
+        networkPreferences: transform(current.networkPreferences),
+      ),
+    );
+  }
+
   Future<void> setChineseConversionMode(ChineseConversionMode mode) {
     return _updatePreferences(
       (AppPreferences current) => current.copyWith(chineseConversionMode: mode),
@@ -140,6 +152,7 @@ class AppPreferencesController extends ChangeNotifier {
   Future<void> _updatePreferences(
     AppPreferences Function(AppPreferences current) transform, {
     bool persist = true,
+    bool notify = true,
     bool requirePersistence = false,
   }) async {
     Future<void>? persistence;
@@ -162,7 +175,7 @@ class AppPreferencesController extends ChangeNotifier {
         });
       }
       _preferences = next;
-      notifyListeners();
+      if (notify) notifyListeners();
       if (persist && !requirePersistence) {
         persistence = _writes.run(() async {
           try {

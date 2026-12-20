@@ -10,6 +10,7 @@ class _SettingsCard extends StatelessWidget {
     required this.chineseConversionMode,
     required this.onChineseConversionModeChanged,
     required this.hostEntry,
+    this.networkEntry,
     required this.versionLabel,
     required this.isCheckingForUpdates,
     required this.onCheckForUpdates,
@@ -24,6 +25,7 @@ class _SettingsCard extends StatelessWidget {
   final ChineseConversionMode chineseConversionMode;
   final ValueChanged<ChineseConversionMode>? onChineseConversionModeChanged;
   final Widget? hostEntry;
+  final Widget? networkEntry;
   final String versionLabel;
   final bool isCheckingForUpdates;
   final VoidCallback? onCheckForUpdates;
@@ -84,6 +86,7 @@ class _SettingsCard extends StatelessWidget {
         },
       ),
       if (hostEntry != null) hostEntry!,
+      if (networkEntry != null) networkEntry!,
       _SettingsEntryRow(label: '当前版本', valueLabel: versionLabel),
       _SettingsEntryRow(
         label: '已屏蔽',
@@ -276,6 +279,7 @@ class _LibraryCard extends StatelessWidget {
     required this.item,
     required this.onTap,
     this.onLongPress,
+    this.longPressLabel,
   });
 
   static const double _titleFontSize = 14;
@@ -305,18 +309,24 @@ class _LibraryCard extends StatelessWidget {
   final ComicCardData item;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final String? longPressLabel;
 
   @override
   Widget build(BuildContext context) {
     final TextScaler textScaler = MediaQuery.textScalerOf(context);
     return ComicCardInk(
+      item: item,
+      longPressLabel: longPressLabel,
       onTap: onTap,
       onLongPress: onLongPress,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Expanded(
-            child: CoverImage(imageUrl: item.coverUrl, borderRadius: 16),
+            child: ComicCardCover(
+              badge: item.badge,
+              child: CoverImage(imageUrl: item.coverUrl, borderRadius: 0),
+            ),
           ),
           const SizedBox(height: 8),
           SizedBox(
@@ -328,7 +338,7 @@ class _LibraryCard extends StatelessWidget {
               style: const TextStyle(
                 fontSize: _titleFontSize,
                 height: _lineHeight,
-                fontWeight: FontWeight.w800,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
@@ -399,21 +409,21 @@ class _HistoryTile extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 15,
-                      fontWeight: FontWeight.w900,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                  if (item.chapterLabel.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 8),
-                    Text(
-                      ChineseConverter.instance.convert(item.chapterLabel),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: colorScheme.onSurface.withValues(alpha: 0.76),
-                        fontWeight: FontWeight.w700,
-                      ),
+                  const SizedBox(height: 8),
+                  Text(
+                    item.chapterLabel.trim().isEmpty
+                        ? '继续阅读'
+                        : '继续阅读 · ${ChineseConverter.instance.convert(item.chapterLabel.trim())}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: colorScheme.primary,
+                      fontWeight: FontWeight.w600,
                     ),
-                  ],
+                  ),
                   if (item.visitedAt.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 6),
                     Text(

@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:reader/models/blocked_content.dart';
+import 'package:reader/services/uri_keys.dart';
 
 part 'page_models/site_pages.dart';
 
@@ -371,30 +372,29 @@ class RankEntryData {
 
 @immutable
 class ChapterData {
-  const ChapterData({
-    required this.label,
-    required this.href,
-    this.subtitle = '',
-  });
+  const ChapterData({required this.label, required this.href});
 
   factory ChapterData.fromJson(Map<String, Object?> json) {
     return ChapterData(
       label: _stringValue(json['label']),
       href: _stringValue(json['href']),
-      subtitle: _stringValue(json['subtitle']),
     );
   }
 
   final String label;
   final String href;
-  final String subtitle;
+
+  String get siteId {
+    final uri = Uri.tryParse(href);
+    if (uri == null || uri.scheme == 'local') return '';
+    return switch (uri.pathSegments) {
+      ['comic', _, 'chapter', final id, ...] => id,
+      _ => '',
+    };
+  }
 
   Map<String, Object?> toJson() {
-    return <String, Object?>{
-      'label': label,
-      'href': href,
-      'subtitle': subtitle,
-    };
+    return <String, Object?>{'label': label, 'href': href};
   }
 }
 
@@ -428,9 +428,6 @@ class ProfileUserData {
     required this.userId,
     required this.username,
     this.nickname = '',
-    this.avatarUrl = '',
-    this.createdAt = '',
-    this.membershipLabel = '',
   });
 
   factory ProfileUserData.fromJson(Map<String, Object?> json) {
@@ -438,18 +435,12 @@ class ProfileUserData {
       userId: _stringValue(json['userId']),
       username: _stringValue(json['username']),
       nickname: _stringValue(json['nickname']),
-      avatarUrl: _stringValue(json['avatarUrl']),
-      createdAt: _stringValue(json['createdAt']),
-      membershipLabel: _stringValue(json['membershipLabel']),
     );
   }
 
   final String userId;
   final String username;
   final String nickname;
-  final String avatarUrl;
-  final String createdAt;
-  final String membershipLabel;
 
   String get displayName => nickname.isNotEmpty ? nickname : username;
 
@@ -458,9 +449,6 @@ class ProfileUserData {
       'userId': userId,
       'username': username,
       'nickname': nickname,
-      'avatarUrl': avatarUrl,
-      'createdAt': createdAt,
-      'membershipLabel': membershipLabel,
     };
   }
 }
@@ -474,6 +462,7 @@ class ProfileLibraryItem {
     this.subtitle = '',
     this.secondaryText = '',
     this.updatedAt = '',
+    this.latestChapterId = '',
   });
 
   factory ProfileLibraryItem.fromJson(Map<String, Object?> json) {
@@ -484,6 +473,7 @@ class ProfileLibraryItem {
       subtitle: _stringValue(json['subtitle']),
       secondaryText: _stringValue(json['secondaryText']),
       updatedAt: _stringValue(json['updatedAt']),
+      latestChapterId: _stringValue(json['latestChapterId']),
     );
   }
 
@@ -493,6 +483,7 @@ class ProfileLibraryItem {
   final String subtitle;
   final String secondaryText;
   final String updatedAt;
+  final String latestChapterId;
 
   Map<String, Object?> toJson() {
     return <String, Object?>{
@@ -502,6 +493,7 @@ class ProfileLibraryItem {
       'subtitle': subtitle,
       'secondaryText': secondaryText,
       'updatedAt': updatedAt,
+      if (latestChapterId.isNotEmpty) 'latestChapterId': latestChapterId,
     };
   }
 }

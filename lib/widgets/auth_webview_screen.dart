@@ -1,15 +1,8 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:reader/services/site_session.dart';
+import 'package:reader/services/network_transport.dart';
+import 'package:reader/widgets/auth_webview_common.dart';
+import 'package:reader/widgets/settings_ui.dart';
 import 'package:webview_flutter/webview_flutter.dart';
-
-class AuthSessionResult {
-  const AuthSessionResult({required this.cookieHeader, required this.cookies});
-
-  final String cookieHeader;
-  final Map<String, String> cookies;
-}
 
 class AuthWebViewScreen extends StatefulWidget {
   const AuthWebViewScreen({
@@ -26,16 +19,23 @@ class AuthWebViewScreen extends StatefulWidget {
 }
 
 class _AuthWebViewScreenState extends State<AuthWebViewScreen> {
-  late final WebViewController _controller;
+  WebViewController? _controller;
   bool _isLoading = true;
-  bool _completed = false;
+  bool _blockedByCustomProxy = false;
 
   @override
   void initState() {
     super.initState();
-    _controller = WebViewController()
+    if (NetworkTransportManager.instance.enforcesCustomProxy) {
+      // 移动端系统 WebView 无法应用应用内自定义代理，禁止静默发起直连请求绕过代理。
+      _blockedByCustomProxy = true;
+      _isLoading = false;
+      return;
+    }
+    final WebViewController controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setUserAgent(widget.userAgent)
+      ..setUserAgent(widget.userAgent);
+    controller
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (_) {
@@ -53,77 +53,68 @@ class _AuthWebViewScreenState extends State<AuthWebViewScreen> {
             setState(() {
               _isLoading = false;
             });
-            await _captureCookiesIfLoggedIn();
+            await captureWebViewLogin(
+              context,
+              controller.runJavaScriptReturningResult,
+            );
           },
         ),
       )
       ..loadRequest(widget.loginUri);
-  }
-
-  Future<void> _captureCookiesIfLoggedIn() async {
-    if (_completed) {
-      return;
-    }
-    try {
-      final Object rawCookies = await _controller.runJavaScriptReturningResult(
-        'document.cookie',
-      );
-      final String cookieHeader = _normalizeJavaScriptString(rawCookies);
-      if (!cookieHeader.contains('token=')) {
-        return;
-      }
-      final Map<String, String> cookies = SiteSession.parseCookieHeader(
-        cookieHeader,
-      );
-      if ((cookies['token'] ?? '').isEmpty || !mounted) {
-        return;
-      }
-      _completed = true;
-      Navigator.of(
-        context,
-      ).pop(AuthSessionResult(cookieHeader: cookieHeader, cookies: cookies));
-    } catch (_) {
-      // Ignore transient login page script errors.
-    }
-  }
-
-  String _normalizeJavaScriptString(Object value) {
-    if (value is String) {
-      final String trimmed = value.trim();
-      if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
-        return jsonDecode(trimmed) as String;
-      }
-      return trimmed;
-    }
-    return value.toString();
+    _controller = controller;
   }
 
   @override
   Widget build(BuildContext context) {
+    final WebViewController? controller = _controller;
     return Scaffold(
       appBar: AppBar(
         title: const Text('登录'),
         actions: <Widget>[
-          IconButton(
-            onPressed: () {
-              _controller.loadRequest(widget.loginUri);
-            },
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-      ),
-      body: Stack(
-        children: <Widget>[
-          Positioned.fill(child: WebViewWidget(controller: _controller)),
-          if (_isLoading)
-            const Positioned.fill(
-              child: ColoredBox(
-                color: Color(0x1AFFFFFF),
-                child: Center(child: CircularProgressIndicator()),
-              ),
+          if (controller != null)
+            IconButton(
+              onPressed: () {
+                controller.loadRequest(widget.loginUri);
+              },
+              icon: const Icon(Icons.refresh_rounded),
             ),
         ],
       ),
+      body: _blockedByCustomProxy || controller == null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 360),
+                  child: AppSurfaceCard(
+                    padding: const EdgeInsets.all(22),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          '当前已启用自定义代理，移动端系统 WebView 无法使用自定义代理。为避免绕过代理，请返回使用账号密码直接登录，或切换为系统代理后再使用网页登录。',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(
+                            context,
+                          ).textTheme.bodyMedium?.copyWith(height: 1.5),
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton.tonal(
+                          onPressed: () => Navigator.of(context).pop(),
+                          child: const Text('返回账号密码登录'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : Stack(
+              children: <Widget>[
+                Positioned.fill(child: WebViewWidget(controller: controller)),
+                if (_isLoading) webViewLoginProgress,
+              ],
+            ),
     );
   }
 }

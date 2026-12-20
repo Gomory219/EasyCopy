@@ -20,8 +20,6 @@ typedef SitePageLoader =
 typedef ProfilePageLoader =
     Future<ProfilePageData> Function(Uri uri, {required String authScope});
 
-typedef DesktopPageLoader = Future<SitePage> Function(Uri uri, {int? loadId});
-
 /// A page source owns retrieval; cache and navigation lifetimes belong to callers.
 abstract interface class SitePageSource {
   Future<SitePage> load(
@@ -64,18 +62,12 @@ enum SitePageRoute {
 }
 
 /// Shared by foreground navigation and chapter download preparation.
+/// Android、Windows 与 iOS 统一走纯 Dart HTML 解析 + Rust 传输层。
 class PlatformHtmlPageSource implements SitePageSource {
-  const PlatformHtmlPageSource({
-    required SiteHtmlPageLoader htmlLoader,
-    required DesktopPageLoader desktopLoader,
-    required bool useDesktopWebView,
-  }) : _htmlLoader = htmlLoader,
-       _desktopLoader = desktopLoader,
-       _useDesktopWebView = useDesktopWebView;
+  const PlatformHtmlPageSource({required SiteHtmlPageLoader htmlLoader})
+    : _htmlLoader = htmlLoader;
 
   final SiteHtmlPageLoader _htmlLoader;
-  final DesktopPageLoader _desktopLoader;
-  final bool _useDesktopWebView;
 
   @override
   Future<SitePage> load(
@@ -84,9 +76,7 @@ class PlatformHtmlPageSource implements SitePageSource {
     NavigationRequestContext? requestContext,
   }) {
     final Uri targetUri = AppConfig.rewriteToCurrentHost(uri);
-    return _useDesktopWebView
-        ? _desktopLoader(targetUri)
-        : _htmlLoader.loadPage(targetUri, authScope: authScope);
+    return _htmlLoader.loadPage(targetUri, authScope: authScope);
   }
 }
 
@@ -121,7 +111,7 @@ class RoutedSitePageSource implements SitePageSource {
       case SitePageRoute.profile:
         return _profileLoader(targetUri, authScope: authScope);
       case SitePageRoute.search:
-        // SiteApiClient owns the Windows WebView2 / Android QUIC transport.
+        // 全平台统一通过 SiteApiClient 与 Rust 传输层请求搜索接口。
         return _apiClient.loadSearchResults(
           query: targetUri.queryParameters['q'] ?? '',
           page: int.tryParse(targetUri.queryParameters['page'] ?? '') ?? 1,

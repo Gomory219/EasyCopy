@@ -49,7 +49,7 @@ class _StorageSectionState extends State<_StorageSection> {
             children: <Widget>[
               const Text(
                 '缓存目录',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -158,11 +158,10 @@ class _StorageSectionState extends State<_StorageSection> {
   }
 
   TopNoticeTone _toneForMessage(String message) {
-    final String normalized = message.trim().toLowerCase();
-    if (normalized.contains('未发现')) {
+    if (message.contains('未发现')) {
       return TopNoticeTone.warning;
     }
-    if (normalized.contains('恢复') || normalized.contains('已')) {
+    if (message.contains('恢复') || message.contains('已')) {
       return TopNoticeTone.success;
     }
     return TopNoticeTone.info;
@@ -195,7 +194,7 @@ class _MigrationProgressPanel extends StatelessWidget {
             children: <Widget>[
               Icon(Icons.sync_rounded, color: colorScheme.secondary),
               const SizedBox(width: 8),
-              Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
+              Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
             ],
           ),
           const SizedBox(height: 10),
@@ -210,20 +209,17 @@ class _MigrationProgressPanel extends StatelessWidget {
           _InfoRow(
             icon: Icons.folder_open_rounded,
             text: '来源：${progress.fromPath}',
-            color: colorScheme.secondary,
           ),
           const SizedBox(height: 6),
           _InfoRow(
             icon: Icons.drive_folder_upload_rounded,
             text: '目标：${progress.toPath}',
-            color: colorScheme.secondary,
           ),
           if (progress.currentItemPath.trim().isNotEmpty) ...<Widget>[
             const SizedBox(height: 6),
             _InfoRow(
               icon: Icons.description_outlined,
               text: progress.currentItemPath,
-              color: colorScheme.secondary,
             ),
           ],
         ],
@@ -232,83 +228,25 @@ class _MigrationProgressPanel extends StatelessWidget {
   }
 }
 
-class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({required this.status});
-
-  final DownloadQueueTaskStatus status;
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final ({Color background, Color foreground, String label}) config =
-        switch (status) {
-          DownloadQueueTaskStatus.queued => (
-            background: colorScheme.surfaceContainerHighest,
-            foreground: colorScheme.onSurface,
-            label: '等待中',
-          ),
-          DownloadQueueTaskStatus.parsing => (
-            background: colorScheme.secondaryContainer,
-            foreground: colorScheme.onSecondaryContainer,
-            label: '解析中',
-          ),
-          DownloadQueueTaskStatus.downloading => (
-            background: colorScheme.primaryContainer,
-            foreground: colorScheme.onPrimaryContainer,
-            label: '下载中',
-          ),
-          DownloadQueueTaskStatus.paused => (
-            background: colorScheme.tertiaryContainer,
-            foreground: colorScheme.onTertiaryContainer,
-            label: '已暂停',
-          ),
-          DownloadQueueTaskStatus.failed => (
-            background: colorScheme.errorContainer,
-            foreground: colorScheme.onErrorContainer,
-            label: '失败',
-          ),
-        };
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: config.background,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Text(
-          config.label,
-          style: TextStyle(
-            color: config.foreground,
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _InfoRow extends StatelessWidget {
-  const _InfoRow({required this.icon, required this.text, required this.color});
+  const _InfoRow({required this.icon, required this.text});
 
   final IconData icon;
   final String text;
-  final Color color;
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Icon(icon, size: 18, color: color),
+        Icon(icon, size: 18, color: colors.secondary),
         const SizedBox(width: 8),
         Expanded(
           child: Text(
             text,
             style: TextStyle(
-              color: Theme.of(
-                context,
-              ).colorScheme.onSurface.withValues(alpha: 0.76),
+              color: colors.onSurface.withValues(alpha: 0.76),
               height: 1.4,
             ),
           ),
@@ -316,111 +254,4 @@ class _InfoRow extends StatelessWidget {
       ],
     );
   }
-}
-
-enum _QueueMenuAction { retry, removeCurrent, removeQueue, removeQueueAndCache }
-
-enum _CachedMenuAction { export, delete }
-
-class _QueuedComicGroup {
-  const _QueuedComicGroup({required this.task, required this.tasks});
-
-  final DownloadQueueTask task;
-  final List<DownloadQueueTask> tasks;
-
-  int get taskCount => tasks.length;
-
-  DownloadQueueTask? get activeTask {
-    return tasks.cast<DownloadQueueTask?>().firstWhere(
-      (DownloadQueueTask? task) =>
-          task != null &&
-          (task.status == DownloadQueueTaskStatus.downloading ||
-              task.status == DownloadQueueTaskStatus.parsing),
-      orElse: () => null,
-    );
-  }
-
-  DownloadQueueTask? get failedTask {
-    return tasks.cast<DownloadQueueTask?>().firstWhere(
-      (DownloadQueueTask? task) =>
-          task?.status == DownloadQueueTaskStatus.failed,
-      orElse: () => null,
-    );
-  }
-
-  DownloadQueueTask? get singleTask => tasks.length == 1 ? tasks.first : null;
-
-  DownloadQueueTaskStatus get status {
-    if (activeTask != null) {
-      return activeTask!.status;
-    }
-    if (failedTask != null) {
-      return DownloadQueueTaskStatus.failed;
-    }
-    return tasks.first.status;
-  }
-
-  String get primaryChapterLabel {
-    final DownloadQueueTask referenceTask = activeTask ?? failedTask ?? task;
-    return referenceTask.chapterLabel;
-  }
-
-  String get summary {
-    final int queuedCount = tasks
-        .where(
-          (DownloadQueueTask item) =>
-              item.status == DownloadQueueTaskStatus.queued,
-        )
-        .length;
-    final int failedCount = tasks
-        .where(
-          (DownloadQueueTask item) =>
-              item.status == DownloadQueueTaskStatus.failed,
-        )
-        .length;
-    final List<String> fragments = <String>[];
-    if (queuedCount > 0) {
-      fragments.add('$queuedCount 话等待中');
-    }
-    if (failedCount > 0) {
-      fragments.add('$failedCount 话失败');
-    }
-    final DownloadQueueTask? runningTask = activeTask;
-    if (runningTask != null && runningTask.progressLabel.trim().isNotEmpty) {
-      fragments.insert(0, runningTask.progressLabel);
-    }
-    if (fragments.isEmpty) {
-      return '${tasks.length} 话待处理';
-    }
-    return fragments.join(' · ');
-  }
-}
-
-List<_QueuedComicGroup> _groupQueue(List<DownloadQueueTask> tasks) {
-  final Map<String, List<DownloadQueueTask>> grouped =
-      <String, List<DownloadQueueTask>>{};
-  for (final DownloadQueueTask task in tasks) {
-    grouped.putIfAbsent(task.comicKey, () => <DownloadQueueTask>[]).add(task);
-  }
-  return grouped.entries
-      .map(
-        (MapEntry<String, List<DownloadQueueTask>> entry) =>
-            _QueuedComicGroup(task: entry.value.first, tasks: entry.value),
-      )
-      .toList(growable: false);
-}
-
-Map<String, CachedComicLibraryEntry> _cachedComicMap(
-  List<CachedComicLibraryEntry> comics,
-) {
-  final Map<String, CachedComicLibraryEntry> result =
-      <String, CachedComicLibraryEntry>{};
-  for (final CachedComicLibraryEntry entry in comics) {
-    final Uri? uri = Uri.tryParse(entry.comicHref);
-    if (uri == null) {
-      continue;
-    }
-    result[Uri(path: uri.path).toString()] = entry;
-  }
-  return result;
 }

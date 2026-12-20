@@ -4,7 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/gestures.dart'
-    show DragStartBehavior, PointerDeviceKind;
+    show Drag, DragStartBehavior, PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:reader/models/app_preferences.dart';
 import 'package:reader/models/chapter_comment.dart';
@@ -27,7 +27,6 @@ import 'package:reader/services/local_comic.dart';
 import 'package:reader/services/local_image_provider.dart';
 import 'package:reader/services/reader_comment_utils.dart';
 import 'package:reader/services/reader_history_recorder.dart';
-import 'package:reader/services/site_session.dart';
 import 'package:reader/utils/platform_capabilities.dart';
 import 'package:reader/widgets/ai_translation_settings_page.dart';
 import 'package:reader/widgets/responsive_layout.dart';
@@ -99,8 +98,11 @@ class ReaderScreenState extends State<ReaderScreen> {
   final ScrollController _settingsSheetScrollController = ScrollController();
   GlobalKey<ReaderBookState> _bookKey = GlobalKey<ReaderBookState>();
   double _instantPageDragDx = 0;
+  int _networkImageRevision = 0;
 
   ReaderController get controller => _controller;
+
+  void retryNetworkImages() => setState(() => _networkImageRevision++);
 
   @override
   void initState() {
@@ -167,7 +169,6 @@ class ReaderScreenState extends State<ReaderScreen> {
   void dispose() {
     _settingsSheetScrollController.dispose();
     _controller.dispose();
-    unawaited(_controller.restoreDefaultEnvironment());
     super.dispose();
   }
 
@@ -226,12 +227,11 @@ class ReaderScreenState extends State<ReaderScreen> {
     final bool isRightToLeft =
         _controller.preferences.readingDirection ==
         ReaderReadingDirection.rightToLeft;
-    final bool forward = isRightToLeft ? tappedLeft : !tappedLeft;
-    if (forward) {
-      unawaited(_controller.stepForward());
-    } else {
-      unawaited(_controller.stepBackward());
-    }
+    _turnPage(isRightToLeft ? tappedLeft : !tappedLeft);
+  }
+
+  void _turnPage(bool forward) {
+    unawaited(forward ? _controller.stepForward() : _controller.stepBackward());
   }
 
   Future<void> _showReaderSettingsSheet() async {
@@ -247,14 +247,13 @@ class ReaderScreenState extends State<ReaderScreen> {
       elevation: 0,
       builder: _buildReaderSettingsSheet,
     );
-    _controller.setSettingsSheetOpen(false);
+    if (mounted) _controller.setSettingsSheetOpen(false);
   }
 
   Widget _buildReaderOverlay(BuildContext context, ReaderPageData page) {
     final EdgeInsets viewPadding = MediaQuery.viewPaddingOf(context);
     final ReaderPreferences preferences = _controller.preferences;
     final double topOffset = preferences.fullscreen ? 2 : viewPadding.top + 6;
-    final int? batteryLevel = _controller.batteryLevel;
     return IgnorePointer(
       child: Stack(
         children: <Widget>[
@@ -263,10 +262,13 @@ class ReaderScreenState extends State<ReaderScreen> {
             Positioned(
               left: 8,
               top: topOffset,
-              child: ReaderStatusLabel(
-                label: batteryLevel == null ? '--%' : '$batteryLevel%',
-                icon: Icons.bolt_rounded,
-                fontSize: 14,
+              child: ValueListenableBuilder<int?>(
+                valueListenable: _controller.batteryLevel,
+                builder: (context, batteryLevel, _) => ReaderStatusLabel(
+                  label: batteryLevel == null ? '--%' : '$batteryLevel%',
+                  icon: Icons.bolt_rounded,
+                  fontSize: 14,
+                ),
               ),
             ),
           if (preferences.showClock)
@@ -294,13 +296,16 @@ class ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  int _displayImageIndex(int imageCount) {
+    final index = _controller.isPaged
+        ? _controller.currentPageIndex
+        : _controller.visibleImageIndex;
+    return index.clamp(0, imageCount - 1);
+  }
+
   String _readerPageCountLabel(ReaderPageData page) {
     if (page.imageUrls.isEmpty) return '--/--';
-    final int visibleIndex =
-        (_controller.isPaged
-                ? _controller.currentPageIndex
-                : _controller.visibleImageIndex)
-            .clamp(0, page.imageUrls.length - 1);
+    final int visibleIndex = _displayImageIndex(page.imageUrls.length);
     if (_controller.isBook &&
         _controller.currentPageIndex < page.imageUrls.length) {
       final BookSpread spread =
@@ -318,21 +323,14 @@ class ReaderScreenState extends State<ReaderScreen> {
   ) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
     final int imageCount = page.imageUrls.length;
-    final bool showSeekBar = imageCount > 1;
-    final int currentImageIndex = imageCount == 0
-        ? 0
-        : (_controller.isPaged
-                  ? _controller.currentPageIndex
-                  : _controller.visibleImageIndex)
-              .clamp(0, imageCount - 1);
     return AppSurfaceCard(
       padding: const EdgeInsets.all(14),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          if (showSeekBar) ...<Widget>[
+          if (imageCount > 1) ...<Widget>[
             ReaderProgressSeekBar(
-              currentIndex: currentImageIndex,
+              currentIndex: _displayImageIndex(imageCount),
               totalCount: imageCount,
               onInteraction: () {
                 _controller.noteUserInteraction();
@@ -483,27 +481,29 @@ class ReaderScreenState extends State<ReaderScreen> {
       bottom: bottomPadding,
       child: IgnorePointer(
         ignoring: !_controller.isChapterControlsVisible,
-        child: AnimatedSlide(
+        child: AnimatedSwitcher(
           duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-          offset: _controller.isChapterControlsVisible
-              ? Offset.zero
-              : const Offset(0, 1.08),
-          child: AnimatedOpacity(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            opacity: _controller.isChapterControlsVisible ? 1 : 0,
-            child: Center(
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: usesWideLayout(context)
-                      ? kWideReaderControlsMaxWidth
-                      : double.infinity,
-                ),
-                child: _buildReaderChapterControls(context, page),
-              ),
-            ),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeOutCubic,
+          transitionBuilder: (child, animation) => SlideTransition(
+            position: Tween(
+              begin: const Offset(0, 1.08),
+              end: Offset.zero,
+            ).animate(animation),
+            child: FadeTransition(opacity: animation, child: child),
           ),
+          child: _controller.isChapterControlsVisible
+              ? Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: usesWideLayout(context)
+                          ? kWideReaderControlsMaxWidth
+                          : double.infinity,
+                    ),
+                    child: _buildReaderChapterControls(context, page),
+                  ),
+                )
+              : null,
         ),
       ),
     );
@@ -566,7 +566,6 @@ class ReaderScreenState extends State<ReaderScreen> {
                 child: _buildReaderImageFrame(
                   context,
                   page: page,
-                  imageIndex: index,
                   imageUrl: page.imageUrls[index],
                   viewportHeight: preferences.pageFit == ReaderPageFit.fitScreen
                       ? MediaQuery.sizeOf(context).height * 0.72
@@ -607,7 +606,6 @@ class ReaderScreenState extends State<ReaderScreen> {
                         child: _buildReaderImageFrame(
                           context,
                           page: page,
-                          imageIndex: i,
                           imageUrl: page.imageUrls[i],
                           viewportHeight: 1,
                         ),
@@ -629,11 +627,7 @@ class ReaderScreenState extends State<ReaderScreen> {
               onEnd: _controller.endBookTurn,
               onChanged: (int index) =>
                   _controller.handlePageChanged(pages[index].start),
-              onEdge: (bool forward) => unawaited(
-                forward
-                    ? _controller.stepForward()
-                    : _controller.stepBackward(),
-              ),
+              onEdge: _turnPage,
               pageBuilder: (BuildContext context, int index, bool? right) {
                 final BookSpread spread = pages[index];
                 final int side = right != null && right != reverse ? 1 : 0;
@@ -654,7 +648,6 @@ class ReaderScreenState extends State<ReaderScreen> {
                     return _buildReaderImageFrame(
                       context,
                       page: page,
-                      imageIndex: image,
                       imageUrl: page.imageUrls[image],
                       viewportHeight: constraints.maxHeight,
                       fit: BoxFit.contain,
@@ -682,8 +675,10 @@ class ReaderScreenState extends State<ReaderScreen> {
     final double topPadding = preferences.fullscreen && preferences.showPageGap
         ? 0
         : 8;
-    final bool showCommentTail = _controller.shouldShowCommentTailPage(page);
+    final int pageCount = _controller.readerPagedPageCount(page);
+    final bool showCommentTail = pageCount > page.imageUrls.length;
     final bool hasNextChapter = page.nextHref.trim().isNotEmpty;
+    final bool hasPreviousChapter = page.prevHref.trim().isNotEmpty;
     final bool instantPageSwitch = preferences.disablePageTransitionAnimation;
     final ScrollPhysics pagePhysics =
         _controller.isZoomGestureLocked || instantPageSwitch
@@ -696,11 +691,9 @@ class ReaderScreenState extends State<ReaderScreen> {
       controller: _controller.pageController,
       physics: pagePhysics,
       reverse: reverse,
-      itemCount: _controller.readerPagedPageCount(page),
+      itemCount: pageCount,
       onPageChanged: _controller.handlePageChanged,
       itemBuilder: (BuildContext context, int index) {
-        final ScrollController scrollController = _controller
-            .pagedScrollControllerFor(index);
         final bool isCommentPage = index >= page.imageUrls.length;
         return LayoutBuilder(
           builder: (BuildContext context, BoxConstraints constraints) {
@@ -713,7 +706,6 @@ class ReaderScreenState extends State<ReaderScreen> {
                 : _buildReaderPagedPageBody(
                     context,
                     page: page,
-                    imageIndex: index,
                     imageUrl: page.imageUrls[index],
                     constraints: constraints,
                     showNextChapterFooter:
@@ -732,7 +724,7 @@ class ReaderScreenState extends State<ReaderScreen> {
                       return false;
                     },
                     child: SingleChildScrollView(
-                      controller: scrollController,
+                      controller: _controller.pagedScrollControllerFor(index),
                       physics: _controller.isZoomGestureLocked
                           ? const NeverScrollableScrollPhysics()
                           : const BouncingScrollPhysics(),
@@ -765,11 +757,9 @@ class ReaderScreenState extends State<ReaderScreen> {
     return NotificationListener<ScrollNotification>(
       onNotification: (ScrollNotification notification) {
         _handleScrollLifecycle(notification);
-        final int pageCount = _controller.readerPagedPageCount(page);
         final bool isLastReaderPage =
             _controller.currentPageIndex >= pageCount - 1;
         final bool isFirstReaderPage = _controller.currentPageIndex <= 0;
-        final bool hasPreviousChapter = page.prevHref.trim().isNotEmpty;
         if (!_controller.isZoomGestureLocked &&
             ((isLastReaderPage && hasNextChapter) ||
                 (isFirstReaderPage && hasPreviousChapter))) {
@@ -805,18 +795,12 @@ class ReaderScreenState extends State<ReaderScreen> {
     if (!isFling && !isDrag) {
       return;
     }
-    final bool forward = reverse ? direction > 0 : direction < 0;
-    if (forward) {
-      unawaited(_controller.stepForward());
-    } else {
-      unawaited(_controller.stepBackward());
-    }
+    _turnPage(reverse ? direction > 0 : direction < 0);
   }
 
   Widget _buildReaderImageFrame(
     BuildContext context, {
     required ReaderPageData page,
-    required int imageIndex,
     required String imageUrl,
     double? viewportHeight,
     BoxFit? fit,
@@ -829,8 +813,9 @@ class ReaderScreenState extends State<ReaderScreen> {
     fit ??= preferences.pageFit == ReaderPageFit.fitWidth
         ? BoxFit.fitWidth
         : BoxFit.contain;
+    final localProvider = localImageProvider(imageUrl);
     final ImageProvider<Object> imageProvider =
-        localImageProvider(imageUrl) ??
+        localProvider ??
         CachedNetworkImageProvider(
           imageUrl,
           cacheManager: AppImageCaches.readerCache,
@@ -841,7 +826,11 @@ class ReaderScreenState extends State<ReaderScreen> {
           color ??
           (showGap ? colorScheme.surface : colorScheme.surfaceContainerLowest),
       child: ReaderChapterImage(
-        key: ValueKey<String>('reader-image-$imageUrl-$viewportHeight'),
+        key: ValueKey((
+          imageUrl,
+          viewportHeight,
+          localProvider == null ? _networkImageRevision : 0,
+        )),
         imageProvider: imageProvider,
         debugUrl: imageUrl,
         fit: fit,
@@ -850,7 +839,6 @@ class ReaderScreenState extends State<ReaderScreen> {
         aspectRatio: _controller.imageAspectRatios[imageUrl],
         onResolvedAspectRatio: (double aspectRatio) {
           if (_controller.page?.uri != page.uri) return;
-          if (!aspectRatio.isFinite || aspectRatio <= 0) return;
           _controller.recordImageAspectRatio(imageUrl, aspectRatio);
         },
       ),
@@ -860,7 +848,6 @@ class ReaderScreenState extends State<ReaderScreen> {
   Widget _buildReaderPagedPageBody(
     BuildContext context, {
     required ReaderPageData page,
-    required int imageIndex,
     required String imageUrl,
     required BoxConstraints constraints,
     required bool showNextChapterFooter,
@@ -880,7 +867,6 @@ class ReaderScreenState extends State<ReaderScreen> {
               _buildReaderImageFrame(
                 context,
                 page: page,
-                imageIndex: imageIndex,
                 imageUrl: imageUrl,
                 viewportHeight: preferences.pageFit == ReaderPageFit.fitScreen
                     ? constraints.maxHeight
@@ -1067,6 +1053,10 @@ class ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
+  ScrollController get _zoomScrollController => _controller.isPaged
+      ? _controller.pagedScrollControllerFor(_controller.currentPageIndex)
+      : _controller.scrollController;
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -1129,11 +1119,7 @@ class ReaderScreenState extends State<ReaderScreen> {
               final double remainingDy = dy - consumedDy;
               double overscrollDy = 0;
               if (!_controller.isBook && remainingDy.abs() > 0.5) {
-                final ScrollController vc = _controller.isPaged
-                    ? _controller.pagedScrollControllerFor(
-                        _controller.currentPageIndex,
-                      )
-                    : _controller.scrollController;
+                final ScrollController vc = _zoomScrollController;
                 if (vc.hasClients) {
                   final double oldOffset = vc.offset;
                   final double rawOffset =
@@ -1166,11 +1152,7 @@ class ReaderScreenState extends State<ReaderScreen> {
                 return;
               }
               _controller.handleZoomedPanEnd(page);
-              final ScrollController vc = _controller.isPaged
-                  ? _controller.pagedScrollControllerFor(
-                      _controller.currentPageIndex,
-                    )
-                  : _controller.scrollController;
+              final ScrollController vc = _zoomScrollController;
               if (vc.hasClients) {
                 final double vy = details.velocity.pixelsPerSecond.dy;
                 if (vy.abs() > 100) {

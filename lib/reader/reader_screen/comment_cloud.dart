@@ -1,14 +1,24 @@
 part of '../reader_screen.dart';
 
 extension _ReaderCommentCloud on ReaderScreenState {
+  static const _messageStyle = TextStyle(
+    fontSize: 12,
+    fontWeight: FontWeight.w700,
+    height: 1.25,
+  );
+  static const double _avatarSize = 22;
+  static const double _avatarStep = _avatarSize - 8;
+
   Widget _buildReaderCommentComposer(
     BuildContext context,
     ReaderPageData page,
   ) {
     final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final SiteSession session = _controller.session;
-    final bool isAuthenticated =
-        session.isAuthenticated && (session.token ?? '').isNotEmpty;
+    final bool isAuthenticated = _controller.session.isAuthenticated;
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(16),
+      borderSide: BorderSide(color: colorScheme.outlineVariant),
+    );
     final Widget actionButton = isAuthenticated
         ? FilledButton(
             onPressed: _controller.isCommentSubmitting
@@ -47,16 +57,9 @@ extension _ReaderCommentCloud on ReaderScreenState {
             hintText: isAuthenticated ? '说点什么...' : '登录后评论',
             filled: true,
             fillColor: colorScheme.surface,
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
-              borderSide: BorderSide(color: colorScheme.outlineVariant),
-            ),
-            enabledBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
-              borderSide: BorderSide(color: colorScheme.outlineVariant),
-            ),
-            focusedBorder: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(16),
+            border: border,
+            enabledBorder: border,
+            focusedBorder: border.copyWith(
               borderSide: BorderSide(color: colorScheme.primary, width: 1.2),
             ),
             contentPadding: const EdgeInsets.fromLTRB(12, 10, 90, 12),
@@ -67,58 +70,6 @@ extension _ReaderCommentCloud on ReaderScreenState {
           child: actionButton,
         ),
       ],
-    );
-  }
-
-  void _handleCommentDragUpdate(DragUpdateDetails details) {
-    final double? primaryDelta = details.primaryDelta;
-    if (primaryDelta == null ||
-        !_controller.commentScrollController.hasClients) {
-      return;
-    }
-    final ScrollPosition position =
-        _controller.commentScrollController.position;
-    final double nextOffset = (position.pixels - primaryDelta)
-        .clamp(0.0, position.maxScrollExtent)
-        .toDouble();
-    if ((nextOffset - position.pixels).abs() < 0.5) return;
-    _controller.commentScrollController.jumpTo(nextOffset);
-  }
-
-  void _handleCommentDragEnd(DragEndDetails details) {
-    if (!_controller.commentScrollController.hasClients) return;
-    final double velocity = -(details.primaryVelocity ?? 0);
-    if (velocity.abs() < 90) return;
-    final ScrollPosition position =
-        _controller.commentScrollController.position;
-    if (position.maxScrollExtent <= 0) return;
-    final double targetOffset = (position.pixels + (velocity * 0.18))
-        .clamp(0.0, position.maxScrollExtent)
-        .toDouble();
-    if ((targetOffset - position.pixels).abs() < 1) return;
-    unawaited(
-      _controller.commentScrollController.animateTo(
-        targetOffset,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      ),
-    );
-  }
-
-  Widget _buildReaderCommentScrollStrip({required bool enabled}) {
-    if (!enabled) return const SizedBox.shrink();
-    return Align(
-      alignment: Alignment.center,
-      child: FractionallySizedBox(
-        widthFactor: 0.3,
-        heightFactor: 1,
-        child: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onVerticalDragUpdate: _handleCommentDragUpdate,
-          onVerticalDragEnd: _handleCommentDragEnd,
-          child: const SizedBox.expand(),
-        ),
-      ),
     );
   }
 
@@ -157,72 +108,7 @@ extension _ReaderCommentCloud on ReaderScreenState {
     if (comments.isEmpty) {
       return _buildReaderCommentEmptyState(colorScheme);
     }
-    final List<ReaderCommentCluster> clusters = buildReaderCommentClusters(
-      comments,
-    );
-    if (clusters.isEmpty) {
-      return _buildReaderCommentEmptyState(colorScheme);
-    }
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final ReaderCommentCloudLayout layout = _buildReaderCommentCloudLayout(
-          context,
-          clusters,
-          maxWidth: constraints.maxWidth,
-        );
-        final double contentHeight = layout.height + 8;
-        final double maxViewportHeight = constraints.hasBoundedHeight
-            ? constraints.maxHeight
-            : contentHeight;
-        final double viewportHeight = math.min(
-          contentHeight,
-          maxViewportHeight,
-        );
-        final bool canScroll = contentHeight > viewportHeight + 0.5;
-        final Widget cloud = Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: SizedBox(
-            width: constraints.maxWidth,
-            height: layout.height,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: layout.placements
-                  .map(
-                    (ReaderCommentBubblePlacement placement) => Positioned(
-                      left: placement.left,
-                      top: placement.top,
-                      child: _buildReaderCommentBubble(
-                        context,
-                        clusters[placement.index],
-                        index: placement.index,
-                        width: placement.width,
-                      ),
-                    ),
-                  )
-                  .toList(growable: false),
-            ),
-          ),
-        );
-        return SizedBox(
-          height: viewportHeight,
-          child: ClipRect(
-            child: Stack(
-              children: <Widget>[
-                IgnorePointer(
-                  ignoring: true,
-                  child: SingleChildScrollView(
-                    controller: _controller.commentScrollController,
-                    physics: const NeverScrollableScrollPhysics(),
-                    child: cloud,
-                  ),
-                ),
-                _buildReaderCommentScrollStrip(enabled: canScroll),
-              ],
-            ),
-          ),
-        );
-      },
-    );
+    return _CommentCloudBody(reader: this, comments: comments);
   }
 
   Widget _buildReaderCommentEmptyState(ColorScheme colorScheme) {
@@ -278,10 +164,10 @@ extension _ReaderCommentCloud on ReaderScreenState {
         for (int offset = 0; offset < span; offset++) {
           top = math.max(top, skyline[start + offset]);
         }
-        if (top < bestTop - 0.5 ||
-            ((top - bestTop).abs() < 0.5 && start < bestStart)) {
+        if (top < bestTop - 0.5) {
           bestTop = top;
           bestStart = start;
+          if (bestTop == 0) break;
         }
       }
       final double left = bestStart * slotWidth;
@@ -291,6 +177,7 @@ extension _ReaderCommentCloud on ReaderScreenState {
           left: left,
           top: bestTop,
           width: metrics.width,
+          height: metrics.height,
         ),
       );
       final double nextHeight = bestTop + metrics.height + runSpacing;
@@ -316,37 +203,24 @@ extension _ReaderCommentCloud on ReaderScreenState {
     const double horizontalPadding = 12;
     const double verticalPadding = 10;
     const double avatarGap = 5;
-    final double avatarWidth = _readerCommentAvatarStackWidth(cluster.count);
-    final TextScaler textScaler = MediaQuery.textScalerOf(context);
-    final InlineSpan textSpan = TextSpan(
-      style: const TextStyle(
-        fontSize: 12,
-        fontWeight: FontWeight.w700,
-        height: 1.25,
-      ),
-      text: cluster.message,
-    );
-    final TextPainter naturalPainter = TextPainter(
-      text: textSpan,
+    final double avatarWidth = _readerCommentAvatarStackWidth(cluster);
+    final TextPainter painter = TextPainter(
+      text: TextSpan(style: _messageStyle, text: cluster.message),
       textDirection: Directionality.of(context),
-      textScaler: textScaler,
+      textScaler: MediaQuery.textScalerOf(context),
     )..layout();
     final double bubbleWidth =
-        (naturalPainter.width + horizontalPadding + avatarWidth + avatarGap)
+        (painter.width + horizontalPadding + avatarWidth + avatarGap)
             .clamp(minBubbleWidth, maxBubbleWidth)
             .toDouble();
-    final TextPainter painter =
-        TextPainter(
-          text: textSpan,
-          textDirection: Directionality.of(context),
-          textScaler: textScaler,
-        )..layout(
-          maxWidth: math.max(
-            18,
-            bubbleWidth - horizontalPadding - avatarWidth - avatarGap,
-          ),
-        );
-    final double contentHeight = math.max(22, painter.height);
+    painter.layout(
+      maxWidth: math.max(
+        18,
+        bubbleWidth - horizontalPadding - avatarWidth - avatarGap,
+      ),
+    );
+    final double contentHeight = math.max(_avatarSize, painter.height);
+    painter.dispose();
     return ReaderCommentBubbleMetrics(
       width: bubbleWidth,
       height: contentHeight + verticalPadding,
@@ -371,11 +245,8 @@ extension _ReaderCommentCloud on ReaderScreenState {
         ThemeData.estimateBrightnessForColor(backgroundColor) == Brightness.dark
         ? Colors.white
         : colorScheme.onSurface;
-    final TextStyle messageStyle = TextStyle(
+    final TextStyle messageStyle = _messageStyle.copyWith(
       color: foregroundColor,
-      fontSize: 12,
-      fontWeight: FontWeight.w700,
-      height: 1.25,
     );
     return SizedBox(
       width: width,
@@ -406,38 +277,29 @@ extension _ReaderCommentCloud on ReaderScreenState {
     );
   }
 
-  double _readerCommentAvatarStackWidth(int count) {
-    const double avatarSize = 22;
-    const double overlap = 8;
-    final int visibleCount = math.max(1, math.min(3, count));
-    return avatarSize + (visibleCount - 1) * (avatarSize - overlap);
+  double _readerCommentAvatarStackWidth(ReaderCommentCluster cluster) {
+    return _avatarSize + (cluster.avatarUrls.length - 1) * _avatarStep;
   }
 
   Widget _buildReaderCommentAvatarStack(
     ReaderCommentCluster cluster,
     Color foregroundColor,
   ) {
-    const double avatarSize = 22;
-    const double overlap = 8;
-    final int visibleCount = math.max(1, math.min(3, cluster.count));
-    final double step = avatarSize - overlap;
+    final int visibleCount = cluster.avatarUrls.length;
     return SizedBox(
-      width: _readerCommentAvatarStackWidth(cluster.count),
-      height: avatarSize,
+      width: _readerCommentAvatarStackWidth(cluster),
+      height: _avatarSize,
       child: Stack(
         clipBehavior: Clip.none,
         children: List<Widget>.generate(visibleCount, (int index) {
           final bool isOverflowAvatar =
               cluster.hasOverflowAvatars && index == visibleCount - 1;
-          final String avatarUrl = index < cluster.avatarUrls.length
-              ? cluster.avatarUrls[index]
-              : '';
           return Positioned(
-            left: index * step,
+            left: index * _avatarStep,
             top: 0,
             child: SizedBox(
-              width: avatarSize,
-              height: avatarSize,
+              width: _avatarSize,
+              height: _avatarSize,
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
@@ -449,7 +311,7 @@ extension _ReaderCommentCloud on ReaderScreenState {
                 child: Stack(
                   fit: StackFit.expand,
                   children: <Widget>[
-                    _buildReaderCommentAvatar(avatarUrl),
+                    _buildReaderCommentAvatar(cluster.avatarUrls[index]),
                     if (isOverflowAvatar)
                       ClipOval(
                         child: ColoredBox(
@@ -478,26 +340,156 @@ extension _ReaderCommentCloud on ReaderScreenState {
   }
 
   Widget _buildReaderCommentAvatar(String avatarUrl) {
-    if (avatarUrl.trim().isEmpty) {
-      return const CircleAvatar(
-        radius: 11,
-        child: Icon(Icons.person_rounded, size: 13),
-      );
-    }
+    const fallback = CircleAvatar(
+      radius: _avatarSize / 2,
+      child: Icon(Icons.person_rounded, size: 13),
+    );
+    if (avatarUrl.trim().isEmpty) return fallback;
+    final pixels = (_avatarSize * MediaQuery.devicePixelRatioOf(context))
+        .ceil();
     return ClipOval(
       child: CachedNetworkImage(
         imageUrl: avatarUrl,
-        width: 22,
-        height: 22,
+        memCacheWidth: pixels,
+        memCacheHeight: pixels,
+        width: _avatarSize,
+        height: _avatarSize,
         fit: BoxFit.cover,
         cacheManager: AppImageCaches.readerCache,
-        errorWidget: (BuildContext context, String url, Object error) {
-          return const CircleAvatar(
-            radius: 11,
-            child: Icon(Icons.person_rounded, size: 13),
-          );
-        },
+        errorWidget: (context, url, error) => fallback,
       ),
+    );
+  }
+}
+
+class _CommentCloudBody extends StatefulWidget {
+  const _CommentCloudBody({required this.reader, required this.comments});
+  final ReaderScreenState reader;
+  final List<ChapterComment> comments;
+
+  @override
+  State<_CommentCloudBody> createState() => _CommentCloudBodyState();
+}
+
+class _CommentCloudBodyState extends State<_CommentCloudBody> {
+  late List<ReaderCommentCluster> _clusters;
+  (double, TextScaler, TextDirection)? _geometry;
+  late ReaderCommentCloudLayout _layout;
+  Drag? _drag;
+
+  @override
+  void initState() {
+    super.initState();
+    _clusters = buildReaderCommentClusters(widget.comments);
+  }
+
+  @override
+  void didUpdateWidget(covariant _CommentCloudBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.comments, oldWidget.comments)) {
+      _clusters = buildReaderCommentClusters(widget.comments);
+      _geometry = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _drag?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reader = widget.reader;
+    if (_clusters.isEmpty) {
+      return reader._buildReaderCommentEmptyState(
+        Theme.of(context).colorScheme,
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final key = (
+          constraints.maxWidth,
+          MediaQuery.textScalerOf(context),
+          Directionality.of(context),
+        );
+        if (_geometry != key) {
+          _layout = reader._buildReaderCommentCloudLayout(
+            context,
+            _clusters,
+            maxWidth: constraints.maxWidth,
+          );
+          _geometry = key;
+        }
+        final height = _layout.height + 8;
+        final viewport = math.min(height, constraints.maxHeight);
+        final scroll = reader.controller.commentScrollController;
+        return SizedBox(
+          height: viewport,
+          child: Stack(
+            children: [
+              IgnorePointer(
+                child: CustomScrollView(
+                  controller: scroll,
+                  primary: false,
+                  slivers: [
+                    SliverLayoutBuilder(
+                      builder: (context, constraints) {
+                        final start =
+                            constraints.scrollOffset + constraints.cacheOrigin;
+                        final end = start + constraints.remainingCacheExtent;
+                        return SliverToBoxAdapter(
+                          child: SizedBox(
+                            height: height,
+                            child: Stack(
+                              children: [
+                                for (final p in _layout.placements)
+                                  if (p.top + 4 <= end &&
+                                      p.top + p.height + 4 >= start)
+                                    Positioned(
+                                      key: ValueKey(p.index),
+                                      left: p.left,
+                                      top: p.top + 4,
+                                      child: reader._buildReaderCommentBubble(
+                                        context,
+                                        _clusters[p.index],
+                                        index: p.index,
+                                        width: p.width,
+                                      ),
+                                    ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              if (height > viewport + 0.5)
+                Align(
+                  child: FractionallySizedBox(
+                    widthFactor: 0.3,
+                    heightFactor: 1,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onVerticalDragStart: (details) {
+                        _drag = scroll.position.drag(
+                          details,
+                          () => _drag = null,
+                        );
+                      },
+                      onVerticalDragUpdate: (details) => _drag?.update(details),
+                      onVerticalDragEnd: (details) => _drag?.end(details),
+                      onVerticalDragCancel: () => _drag?.cancel(),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
